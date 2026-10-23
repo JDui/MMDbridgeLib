@@ -1,6 +1,7 @@
 import { ActionIcon, Button, Checkbox, NativeSelect, SegmentedControl, Slider, TextInput, UnstyledButton, Alert, AppShell, Badge, Menu, Modal, MultiSelect, Progress, Tabs } from "@mantine/core";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, Box, Boxes, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Clapperboard, FileText, Folder, FolderOpen, Grid2X2, History, Layers3, Link2, ListTodo, Minus, MoreHorizontal, PanelRight, Play, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Star, X } from "lucide-react";
+import { ArrowUpRight, Box, Boxes, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Clapperboard, FileText, Folder, FolderOpen, History, Layers3, Link2, ListTodo, Minus, MoreHorizontal, PanelRight, Play, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Star, X } from "lucide-react";
+import { PanelDivider, usePanelWidths } from "./PanelDivider";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { AgentLinkPage } from "./AgentLinkPage";
 import { invoke } from "@tauri-apps/api/core";
@@ -338,7 +339,13 @@ export default function App() {
   const [filterGroupOp, setFilterGroupOp] = useState<"and" | "or">("and");
   const [filterRules, setFilterRules] = useState<BuilderRule[]>([{ field: "assetType", operator: "eq", value: "motion", negate: false }]);
   const batchRegeneration = useRef(false);
-  const [tagNames, setTagNames] = useState<string[]>([]);
+  const [tagCounts, setTagCounts] = useState<Array<{ name: string; count: number }>>([]);
+  const [tagCountsType, setTagCountsType] = useState<AssetType | "all">("all");
+  const scopedTagCounts = tagCountsType === activeType ? tagCounts : [];
+  const tagNames = useMemo(() => scopedTagCounts.map((tag) => tag.name), [tagCounts, tagCountsType, activeType]);
+  const [tagSidebarOpen, setTagSidebarOpen] = useState(() => readPreference("mmdbridge-tag-sidebar") === "true");
+  const [tagSidebarSearch, setTagSidebarSearch] = useState("");
+  useEffect(() => writePreference("mmdbridge-tag-sidebar", String(tagSidebarOpen)), [tagSidebarOpen]);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [tagMatch, setTagMatch] = useState<"and" | "or">("and");
   const [skeletonClass, setSkeletonClass] = useState<AssetViewState["skeletonClass"]>("all");
@@ -352,7 +359,14 @@ export default function App() {
   useEffect(() => { if (activeType !== "all" && activeType !== "model") setSkeletonClass("all"); }, [activeType]);
   const [selected, setSelected] = useState<Asset | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const inspectorVisible = inspectorOpen && !agentLinkOpen;
+  const panels = usePanelWidths(inspectorVisible);
+  const [folderExpansion, setFolderExpansion] = useState<Record<string, boolean>>({});
   const [selectedDetailsRevision, setSelectedDetailsRevision] = useState(0);
+  const [armedTagRemoval, setArmedTagRemoval] = useState<{ assetId: string; name: string } | null>(null);
+  const [removingTag, setRemovingTag] = useState(false);
+  const tagRemovalInFlight = useRef(false);
+  useEffect(() => setArmedTagRemoval(null), [selected?.id, selectedDetailsRevision, inspectorOpen]);
   const currentDetails = selectedDetails?.assetId === selected?.id && selectedDetails?.revision === selectedDetailsRevision ? selectedDetails : null;
   const detailsReady = currentDetails?.status === "ready";
   const assetTags = detailsReady ? currentDetails.tags : [];
@@ -384,7 +398,6 @@ export default function App() {
   const [operationJournalError, setOperationJournalError] = useState("");
   const [operationJournal, setOperationJournal] = useState<AssetOperationJournalEntry[]>([]);
   const [libraryScrollParent, setLibraryScrollParent] = useState<HTMLDivElement | null>(null);
-  const [folderBrowserCompact, setFolderBrowserCompact] = useState(false);
   const [query, setQuery] = useState("");
   const [searchText, setSearchText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -509,7 +522,6 @@ export default function App() {
               setActiveDirectory(null);
               setNotice("上次浏览的资产根目录已移除，请重新选择目录。");
             } else {
-              setActiveType(root.assetType);
               if (activeDirectory && !isPathWithinRoot(activeDirectory, root.path)) {
                 setActiveDirectory(null);
               } else if (activeDirectory && sameDirectoryPath(activeDirectory, root.path)) {
@@ -569,7 +581,12 @@ export default function App() {
           scanStatesRef.current = value;
           setScanStates(value);
         }).catch(reportError),
-        invoke<string[]>("tags_list").then((value) => { if (current()) setTagNames(value); }).catch(reportError),
+        invoke<Array<{ name: string; count: number }>>("tags_summary", { assetType: activeType === "all" ? null : activeType }).then((value) => {
+          if (!current()) return;
+          setTagCounts(value); setTagCountsType(activeType);
+          const names = new Set(value.map((tag) => tag.name));
+          setSelectedTags((previous) => { const next = previous.filter((name) => names.has(name)); return next.length === previous.length ? previous : next; });
+        }).catch(reportError),
         invoke<SavedFilter[]>("filters_list").then((value) => { if (current()) setSavedFilters(value); }).catch(reportError),
       ]);
     } catch (reason) {
@@ -783,21 +800,17 @@ export default function App() {
     setFavoritesOnly(false);
     setActiveSavedFilterId(null);
     setActiveType(type);
-    if (!stayInFolders) setViewMode("assets");
-    setActiveRoot(null);
-    setActiveDirectory(null);
+    if (!stayInFolders) {
+      setViewMode("assets");
+      setActiveRoot(null);
+      setActiveDirectory(null);
+    }
     setSelected(null);
-  }
-
-  function setFolderBrowserCollapse(progress: number) {
-    libraryScrollParent?.style.setProperty("--folder-collapse", String(progress));
-    setFolderBrowserCompact(progress >= 1);
   }
 
   function enterFolderView(asset?: Asset) {
     setAgentLinkOpen(false);
     pendingScrollRestore.current = null;
-    setFolderBrowserCollapse(Math.min(1, Math.max(0, (libraryScrollParent?.scrollTop ?? 0) / 240)));
     if (viewMode === "assets") {
       const snapshot: AssetViewState = {
         activeType, activeMotionFormat, activeRoot, activeDirectory, activeSavedFilterId,
@@ -827,7 +840,8 @@ export default function App() {
     if (!activeRoot) {
       const savedRoot = readPreference("mmdbridge-folder-root");
       const savedPath = readPreference("mmdbridge-folder-path");
-      const root = rootsRef.current.find((item) => item.id === savedRoot);
+      const root = rootsRef.current.find((item) => item.id === savedRoot)
+        ?? (rootsRef.current.length === 1 ? rootsRef.current[0] : undefined);
       if (root) {
         setActiveRoot(root.id);
         setActiveType(root.assetType);
@@ -1383,8 +1397,7 @@ export default function App() {
   function toggleBulkSelection(asset: Asset) {
     if (!bulkSelectMode) {
       setSelected(asset);
-      // Keep card positions stable between the two clicks of a double-click.
-      // The details button controls the panel; an open panel follows selection.
+      setInspectorOpen(true);
       return;
     }
     setBulkSelectedIds((current) => {
@@ -1405,13 +1418,21 @@ export default function App() {
   }
 
   async function removeTag(name: string) {
-    if (!selected || !detailsReady || busy) return;
+    if (!selected || !detailsReady || busy || tagRemovalInFlight.current) return;
     const assetId = selected.id;
+    if (armedTagRemoval?.assetId !== assetId || armedTagRemoval.name !== name) {
+      setArmedTagRemoval({ assetId, name });
+      return;
+    }
+    setArmedTagRemoval(null);
+    tagRemovalInFlight.current = true;
+    setRemovingTag(true);
     try {
       await invoke("tag_remove", { assetId, name });
       await refresh();
       setNotice(`已移除标签“${name}”。`);
     } catch (reason) { setError(toUiError(reason)); }
+    finally { tagRemovalInFlight.current = false; setRemovingTag(false); }
   }
 
   async function toggleFavorite(asset: Asset) {
@@ -1545,8 +1566,7 @@ export default function App() {
     setSearchText(query.trim());
   }
 
-  const visibleAssets = assets.filter((asset) => (viewMode !== "folders" || !!activeRoot)
-    && (activeType === "all" || asset.assetType === activeType)
+  const visibleAssets = assets.filter((asset) => (activeType === "all" || asset.assetType === activeType)
     && (!activeRoot || asset.rootId === activeRoot));
   const folderRoot = roots.find((root) => root.id === activeRoot);
   const currentDirectoryPage = folderRoot && directoryPage
@@ -1559,11 +1579,14 @@ export default function App() {
   function renderFolderNodes(nodes: FolderTreeNode[], depth = 0): React.ReactNode {
     return nodes.slice().sort((left, right) => left.name.localeCompare(right.name, "zh-CN")).map((node) => {
       const selectedFolder = activeDirectory !== null && sameDirectoryPath(activeDirectory, node.path);
-      const expanded = activeDirectory !== null && isPathWithinRoot(activeDirectory, node.path);
+      const expanded = folderExpansion[node.path] ?? (activeDirectory !== null && isPathWithinRoot(activeDirectory, node.path));
       return <div key={node.path}>
-        <UnstyledButton className={`folder-tree-node ${selectedFolder ? "selected" : ""}`} style={{ paddingLeft: `${10 + depth * 16}px` }} title={node.path} aria-expanded={node.children.size ? expanded : undefined} aria-current={selectedFolder ? "location" : undefined} onClick={() => { setActiveDirectory(node.path); setSelected(null); }}>
-          <span aria-hidden="true">{node.children.size ? expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} /> : "·"}</span><strong>{node.name}</strong><small>{node.count.toLocaleString()}</small>
-        </UnstyledButton>
+        <div className="folder-node-row" style={{ paddingLeft: `${depth * 12}px` }}>
+          {node.children.size ? <ActionIcon variant="subtle" size="xs" className="folder-expand" aria-label={`${expanded ? "收起" : "展开"} ${node.name}`} aria-expanded={expanded} onClick={() => setFolderExpansion((current) => ({ ...current, [node.path]: !expanded }))}>{expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</ActionIcon> : <span className="folder-leaf-dot" aria-hidden="true">·</span>}
+          <UnstyledButton className={`folder-tree-node ${selectedFolder ? "selected" : ""}`} title={node.path} aria-current={selectedFolder ? "location" : undefined} onClick={() => { setActiveDirectory(node.path); setSelected(null); }}>
+            <Folder size={13} aria-hidden="true" /><strong>{node.name}</strong><small>{node.count.toLocaleString()}</small>
+          </UnstyledButton>
+        </div>
         {expanded && node.children.size > 0 && renderFolderNodes(Array.from(node.children.values()), depth + 1)}
       </div>;
     });
@@ -1573,11 +1596,10 @@ export default function App() {
       ? currentDirectoryPage?.visibleCount ?? (cachedDirectoryCount || (recursiveScope && !activeDirectory ? counts.byRoot[activeRoot] ?? 0 : 0)) : 0
     : activeDirectory ? directoryPage?.visibleCount ?? 0
       : activeRoot ? counts.byRoot[activeRoot] ?? 0 : activeType === "all" ? counts.all : counts[activeType];
-  const showIndexedTotal = !searchText && !favoritesOnly && !activeSavedFilterId && !quickExpression && (activeType !== "motion" || activeMotionFormat === "all") && (viewMode !== "folders" || !!activeRoot);
-  const activeTitle = viewMode === "folders"
+  const showIndexedTotal = !searchText && !favoritesOnly && !activeSavedFilterId && !quickExpression && (activeType !== "motion" || activeMotionFormat === "all");
+  const activeTitle = tagSidebarOpen ? folderRoot?.displayName ?? "全部资产" : viewMode === "folders"
     ? folderRoot?.displayName ?? "文件夹"
     : favoritesOnly ? "收藏" : savedFilters.find((filter) => filter.id === activeSavedFilterId)?.name ?? (activeRoot ? roots.find((root) => root.id === activeRoot)?.displayName ?? "资产库" : activeType === "all" ? "全部资产" : categoryLabels[activeType]);
-  const libraryHomeActive = !agentLinkOpen && viewMode === "assets" && activeType === "all" && !activeRoot && !favoritesOnly && !activeSavedFilterId;
   const hasQueryFilters = !!(searchText || quickExpression || activeSavedFilterId || (activeType === "motion" && activeMotionFormat !== "all"));
   const emptyKind = assetQueryError ? "error" : !roots.length ? "no-roots" : hasQueryFilters ? "filter" : favoritesOnly ? "favorite"
     : (activeDirectory || (viewMode === "folders" && activeRoot)) && (activeRoot ? (counts.byRoot[activeRoot] ?? 0) > 0 : counts.all > 0) ? "folder" : "collection";
@@ -1606,21 +1628,46 @@ export default function App() {
   }
 
   return (
-    <AppShell className="app-shell" navbar={{ width: { base: 212, sm: 212, md: 224, lg: 236 }, breakpoint: 0 }} aside={{ width: { base: 268, sm: 268, md: 288, lg: 312 }, breakpoint: 0, collapsed: { desktop: !inspectorOpen || agentLinkOpen } }} padding={0} withBorder={false} transitionDuration={0}>
+    <AppShell className="app-shell" navbar={{ width: panels.leftWidth, breakpoint: 0 }} aside={{ width: panels.rightWidth, breakpoint: 0, collapsed: { desktop: !inspectorVisible } }} padding={0} withBorder={false} transitionDuration={0}>
       <AppShell.Navbar className="sidebar">
         <div className="brand-row">
           <div className="brand-mark"><Boxes size={25} strokeWidth={1.5} aria-hidden="true" /></div>
           <div><div className="brand-name">MMDbridge<span>Lib</span></div><div className="brand-subtitle">资产管理</div></div>
         </div>
 
-        <UnstyledButton className={`nav-item library-home ${libraryHomeActive ? "active" : ""}`} aria-current={libraryHomeActive ? "page" : undefined} onClick={() => selectCategory("all")}>
-          <Grid2X2 className="nav-icon" size={18} strokeWidth={1.6} aria-hidden="true" /><span>资产库</span><span className="count">{counts.all}</span>
-        </UnstyledButton>
-        <UnstyledButton className={`nav-item folder-home ${!agentLinkOpen && viewMode === "folders" ? "active" : ""}`} aria-current={!agentLinkOpen && viewMode === "folders" && !activeRoot ? "page" : undefined} onClick={() => enterFolderView()}>
-          <Folder className="nav-icon" size={18} strokeWidth={1.6} aria-hidden="true" /><span>文件夹</span>
-        </UnstyledButton>
+        <SegmentedControl className="sidebar-view-switch" aria-label="侧边栏视图" fullWidth radius="xl" size="xs" value={tagSidebarOpen ? "tags" : viewMode} onClick={() => { if (agentLinkOpen) setAgentLinkOpen(false); }} onChange={(value) => {
+          setAgentLinkOpen(false);
+          setTagSidebarOpen(value === "tags");
+          if (value === "tags") return;
+          if (value === "folders" && viewMode !== "folders") enterFolderView();
+          else if (value === "assets" && viewMode !== "assets") returnToAssetView();
+          setSelectedTags(selectedTags);
+        }} data={[
+          { value: "assets", label: "资产" },
+          { value: "folders", label: "目录" },
+          { value: "tags", label: "标签" },
+        ]} />
+        {!agentLinkOpen && tagSidebarOpen ? <section className="sidebar-tags" aria-label="按标签筛选">
+          <div className="sidebar-section-heading"><span>标签</span>{selectedTags.length > 0 && <Button variant="subtle" size="xs" onClick={() => setSelectedTags([])}>清除</Button>}</div>
+          <TextInput className="sidebar-tag-search" size="xs" placeholder="搜索标签" aria-label="搜索侧栏标签" value={tagSidebarSearch} onChange={(event) => setTagSidebarSearch(event.target.value)} />
+          {selectedTags.length > 1 && <SegmentedControl size="xs" fullWidth aria-label="标签匹配方式" value={tagMatch} onChange={(value) => setTagMatch(value as "and" | "or")} data={[{ value: "and", label: "全部满足" }, { value: "or", label: "任一满足" }]} />}
+          <div className="sidebar-tag-list">
+            {scopedTagCounts.filter((tag) => tag.name.toLocaleLowerCase().includes(tagSidebarSearch.trim().toLocaleLowerCase())).map((tag) => <UnstyledButton key={tag.name} className={`sidebar-tag${selectedTags.includes(tag.name) ? " active" : ""}`} aria-pressed={selectedTags.includes(tag.name)} aria-label={`${tag.name} ${tag.count}`} title={`${tag.name} ${tag.count.toLocaleString()} · 当前类型资产数`} onClick={() => setSelectedTags((current) => current.includes(tag.name) ? current.filter((name) => name !== tag.name) : [...current, tag.name])}><span>{tag.name}</span><small>{tag.count.toLocaleString()}</small></UnstyledButton>)}
+            {!scopedTagCounts.length && <div className="tag-empty">尚无标签</div>}
+          </div>
+        </section> : !agentLinkOpen && viewMode === "folders" ? <section className="sidebar-folders" aria-label="资产目录树">
+          <div className="sidebar-section-heading"><span>资产目录</span><ActionIcon variant="subtle" size="sm" aria-label="添加资产根目录" onClick={addAnyRoot}><Plus size={15} /></ActionIcon></div>
+          <div className="sidebar-folder-tree">
+            {roots.map((root) => <div className="sidebar-folder-root" key={root.id}>
+              <UnstyledButton className={`folder-root-node${activeRoot === root.id && !activeDirectory ? " selected" : ""}`} title={root.path} aria-expanded={activeRoot === root.id} aria-current={activeRoot === root.id && !activeDirectory ? "location" : undefined} onClick={() => { setActiveRoot(root.id); setActiveDirectory(null); setActiveType(root.assetType); setActiveMotionFormat("all"); setSelected(null); }}>
+                {activeRoot === root.id ? <ChevronDown size={13} /> : <ChevronRight size={13} />}<FolderOpen size={15} /><strong>{root.displayName}</strong><small>{(counts.byRoot[root.id] ?? 0).toLocaleString()}</small>
+              </UnstyledButton>
+              {activeRoot === root.id && <div className="folder-root-children">{renderFolderNodes(folderTree)}</div>}
+            </div>)}
+            {!roots.length && <div className="sidebar-folder-empty">添加资产目录后在此浏览</div>}
+          </div>
+        </section> : <div className="sidebar-library-navigation">
         <UnstyledButton className={`nav-item agentlink-navigation ${agentLinkOpen ? "active" : ""}`} aria-current={agentLinkOpen ? "page" : undefined} onClick={() => { setAssetMenu(null); setRootMenu(null); setFilterBuilderOpen(false); setAgentLinkMounted(true); setAgentLinkOpen(true); }}><Link2 className="nav-icon" size={18} strokeWidth={1.6} aria-hidden="true" /><span>AgentLink</span></UnstyledButton>
-        <div className="sidebar-section-heading"><span>资产类型</span><ActionIcon variant="subtle" size="sm" aria-label="添加资产根目录" className="icon-button tiny" onClick={addAnyRoot}><Plus size={15} aria-hidden="true" /></ActionIcon></div>
         {(Object.keys(categoryLabels) as AssetType[]).map((type) => (
           <div className={`type-block ${activeType === type ? "type-selected" : ""}`} key={type}>
             <UnstyledButton className="nav-item type-item" aria-current={!agentLinkOpen && viewMode === "assets" && activeType === type && !activeRoot && !favoritesOnly && !activeSavedFilterId ? "page" : undefined} onClick={() => selectCategory(type)}>
@@ -1654,6 +1701,8 @@ export default function App() {
           </div>;
         })}
 
+        </div>}
+
         <div className="sidebar-bottom">
           <Button className="sidebar-add" fullWidth leftSection={<Plus size={16} aria-hidden="true" />} onClick={addAnyRoot}>添加资产目录</Button>
           <div className="storage-label"><span>本地资产库</span><span>{roots.length} 个目录</span></div>
@@ -1661,6 +1710,8 @@ export default function App() {
         </div>
       </AppShell.Navbar>
 
+      <PanelDivider side="left" width={panels.leftWidth} min={184} max={panels.leftMax} onChange={panels.setLeft} />
+      {inspectorVisible && <PanelDivider side="right" width={panels.rightWidth} min={248} max={panels.rightMax} onChange={panels.setRight} />}
       <AppShell.Main className="main-area">
         {agentLinkMounted && <AgentLinkPage active={agentLinkOpen} initialScope={{rootIds:activeRoot ? [activeRoot] : null,assetTypes:activeType === "all" ? ["model","motion","scene"] : [activeType],onlyUnrecognized:false,recognizeDuringScan:false}} roots={roots} onLibraryChanged={refresh} />}
         <div className="library-page" hidden={agentLinkOpen}>
@@ -1679,12 +1730,11 @@ export default function App() {
 
         <div className={`library-content${viewMode === "folders" ? " browsing-folders" : ""}`} ref={setLibraryScrollParent} onScroll={(event) => {
           const scroller = event.currentTarget;
-          if (viewMode === "folders") setFolderBrowserCollapse(Math.min(1, Math.max(0, scroller.scrollTop / 240)));
           if (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 900) void loadNextAssetPage();
         }}>
           <div className="page-heading">
             <div className="heading-copy"><h1>{activeTitle}<span className="heading-count">{(showIndexedTotal ? indexedTotal : visibleAssets.length).toLocaleString()}{!showIndexedTotal && nextAssetCursor ? "+" : ""}</span></h1></div>
-            <div className="view-controls"><SegmentedControl className="library-view-switch" aria-label="浏览视图" size="xs" value={viewMode} onChange={(value) => { if (value === "folders") enterFolderView(); else returnToAssetView(); }} data={[{ value: "assets", label: "资源" }, { value: "folders", label: "目录" }]} /><Button variant="filled" className="open-model-button" leftSection={<Plus size={16} aria-hidden="true" />} onClick={() => void openModelPreview()}>打开模型</Button><label className="card-size-control">视图大小 <Slider  min={130} max={300} step={10} value={cardSize} thumbLabel="资产卡片大小" onChange={(value) => setCardSize(value)} /></label></div>
+            <div className="view-controls"><Button variant="filled" className="open-model-button" leftSection={<Plus size={16} aria-hidden="true" />} onClick={() => void openModelPreview()}>打开模型</Button><label className="card-size-control">视图大小 <Slider  min={130} max={300} step={10} value={cardSize} thumbLabel="资产卡片大小" onChange={(value) => setCardSize(value)} /></label></div>
           </div>
 
           <Tabs value={activeType} onChange={(value) => { if (value) selectCategory(value as AssetType | "all", viewMode === "folders"); }}>
@@ -1697,7 +1747,7 @@ export default function App() {
           </Tabs.List>
           </Tabs>
           <div className="quick-filters" aria-label="标签与骨架筛选">
-            <MultiSelect className="tag-filter-select" aria-label="标签筛选" placeholder="搜索并选择标签…" data={tagNames} value={selectedTags} onChange={setSelectedTags} searchable clearable hidePickedOptions maxValues={24} limit={80} nothingFoundMessage="没有匹配标签" clearButtonProps={{ "aria-label": "清除标签筛选" }} comboboxProps={{ zIndex: 310 }} size="xs" />
+            <MultiSelect className="tag-filter-select" aria-label="标签筛选" placeholder="搜索并选择标签…" data={tagNames} value={selectedTags} onChange={setSelectedTags} searchable clearable hidePickedOptions limit={80} nothingFoundMessage="没有匹配标签" clearButtonProps={{ "aria-label": "清除标签筛选" }} comboboxProps={{ zIndex: 310 }} size="xs" />
             {selectedTags.length > 1 && <NativeSelect aria-label="标签组合方式" value={tagMatch} onChange={(event) => setTagMatch(event.target.value as "and" | "or")}><option value="and">全部标签</option><option value="or">任一标签</option></NativeSelect>}
             {(activeType === "all" || activeType === "model") && <NativeSelect aria-label="骨架筛选" value={skeletonClass} onChange={(event) => setSkeletonClass(event.target.value as AssetViewState["skeletonClass"])}><option value="all">全部骨架</option><option value="standard">MMD 标准人形</option><option value="nonstandard">非标准</option><option value="unknown">待分类</option></NativeSelect>}
             {quickExpression && <Button onClick={() => { setSelectedTags([]); setSkeletonClass("all"); }}>清除筛选</Button>}
@@ -1706,8 +1756,7 @@ export default function App() {
             {([ ["all", "全部动作"], ["vmd", "VMD 动作"], ["vpd", "VPD 姿势"] ] as Array<[MotionFormat, string]>).map(([format, label]) =>
               <Tabs.Tab key={format} value={format}>{label}</Tabs.Tab>)}
           </Tabs.List></Tabs>}
-          {viewMode === "folders" && <section className={`folder-browser${folderBrowserCompact ? " compact" : ""}`} aria-label="按文件夹浏览资产">
-            <div className="folder-browser-toolbar">
+          {viewMode === "folders" && (!tagSidebarOpen || !!activeRoot) && <section className="folder-location" aria-label="当前文件夹">
               <div className="folder-breadcrumbs">
                 {folderRoot ? <>
                   <Button onClick={() => { setActiveType("all"); setActiveRoot(null); setActiveDirectory(null); setSelected(null); }}>全部根目录</Button>
@@ -1715,13 +1764,8 @@ export default function App() {
                   {(activeDirectory ?? folderRoot.path).slice(folderRoot.path.length).split(/[\\/]/).filter(Boolean).map((part, index, all) => <Button key={`${part}-${index}`} onClick={() => { setActiveDirectory(`${folderRoot.path.replace(/[\\/]+$/, "")}\\${all.slice(0, index + 1).join("\\")}`); setSelected(null); }}>› {part}</Button>)}
                 </> : <strong>全部根目录</strong>}
               </div>
-              <div className="folder-view-actions"><Button className="folder-return-assets" aria-expanded={!folderBrowserCompact} onClick={() => setFolderBrowserCollapse(folderBrowserCompact ? 0 : 1)}>{folderBrowserCompact ? "展开目录" : "收起目录"}</Button>
-                {folderRoot && <span className="folder-visible-count">{indexedTotal.toLocaleString()} 项</span>}
-                <Checkbox className="recursive-scope-toggle" checked={recursiveScope} onChange={(event) => setRecursiveScope(event.target.checked)} label={<>包含子目录</>} />
-              </div>
-            </div>
-            {!folderRoot ? <div className="folder-root-grid">{roots.filter((root) => activeType === "all" || root.assetType === activeType).map((root) => <UnstyledButton key={root.id} className="folder-root-card" onClick={() => { setActiveRoot(root.id); setActiveDirectory(null); setActiveType(root.assetType); setActiveMotionFormat("all"); setActiveSavedFilterId(null); setFavoritesOnly(false); setSelected(null); }} title={root.path}><span className={`type-icon ${root.assetType}`}><AssetKindIcon type={root.assetType} /></span><strong>{root.displayName}</strong><small>{(counts.byRoot[root.id] ?? 0).toLocaleString()} 项 · {root.path}</small></UnstyledButton>)}{!roots.length && <UnstyledButton className="folder-root-card add-folder-root" onClick={addAnyRoot}><Plus size={18} aria-hidden="true" /> 添加资产根目录</UnstyledButton>}</div>
-              : <div className="folder-tree" aria-label={`${folderRoot.displayName} 的目录层级`}>{renderFolderNodes(folderTree)}</div>}
+              <Checkbox className="recursive-scope-toggle" checked={recursiveScope} onChange={(event) => setRecursiveScope(event.target.checked)} label="包含子目录" />
+              {!folderRoot && <span className="folder-location-hint">选择左侧目录可缩小范围</span>}
           </section>}
 
           {bulkSelectMode && <div className="bulk-actions" aria-label="批量操作">
@@ -1759,7 +1803,7 @@ export default function App() {
           {error && <Alert color="red" title="操作未完成" withCloseButton onClose={() => setError("")} closeButtonLabel="关闭错误提示" mb="sm">{error}{error.startsWith("资产读取超时") && <Button ml="sm" onClick={() => { setError(""); void refresh(); }}>重新读取</Button>}</Alert>}
           {notice && <Alert color="mint" title={busy ? "正在处理" : undefined} withCloseButton onClose={() => setNotice("")} closeButtonLabel="关闭任务提示" mb="sm" role="status">{notice}</Alert>}
 
-          {viewMode === "folders" && !folderRoot ? null : isRefreshing ? <div className="asset-grid-waiting" role="status">正在读取资产…</div> : visibleAssets.length ? libraryScrollParent ? <VirtuosoGrid
+          {isRefreshing ? <div className="asset-grid-waiting" role="status">正在读取资产…</div> : visibleAssets.length ? libraryScrollParent ? <VirtuosoGrid
             data={visibleAssets}
             customScrollParent={libraryScrollParent}
             increaseViewportBy={{ top: 360, bottom: 720 }}
@@ -1828,7 +1872,10 @@ export default function App() {
           </div></div>
           {selected.assetType === "model" && <div className="detail-row"><span>骨架分类</span><strong>{selected.metadata.skeleton_class === "standard" ? "MMD 标准人形" : selected.metadata.skeleton_class === "nonstandard" ? "非标准" : "待分类"}</strong></div>}
           <div className="inspector-section source-section"><div className="section-title">源文件</div><div className="source-path" title={selected.primarySource}><FileText className="file-icon" size={17} aria-hidden="true" /><div><strong>{selected.primarySource.split(/[\\/]/).pop()}</strong><small>{selected.assetDirectory}</small></div></div><div className="asset-file-actions"><Button disabled={busy} onClick={() => void planRenameAsset(selected)}>重命名资产包</Button><Button disabled={busy} onClick={() => void planMoveAssets([selected.id])}>移动…</Button>{selected.assetType === "model" && selected.primarySource.toLowerCase().endsWith(".pmx") ? <Button color="red" className="danger" disabled={busy} onClick={() => void requestAssetOperation("delete_model", [selected.id])}>删除模型…</Button> : <Button disabled={busy} onClick={() => void requestAssetOperation("recycle", [selected.id])}>移到回收站…</Button>}</div></div>
-          <div className="inspector-section tags-section"><div className="section-title">标签 <ActionIcon variant="subtle" size="sm" className="add-tag" aria-label="添加用户标签" title="添加用户标签" disabled={!detailsReady || busy} onClick={() => void addTag()}><Plus size={15} aria-hidden="true" /></ActionIcon></div>{currentDetails?.status === "failed" ? <Alert color="red" title="标签与关系读取失败" role="alert">{currentDetails.error}<Button disabled={busy} onClick={() => setSelectedDetailsRevision((value) => value + 1)}>重试详情</Button></Alert> : !detailsReady ? <div className="tag-empty" role="status">正在加载标签与关系…</div> : assetTags.length ? <div className="tag-list">{assetTags.map((tag) => <span className={`tag-chip ${tag.source}`} key={`${tag.name}-${tag.source}`} title={`来源：${tag.source === "user" ? "手动" : tag.source === "parser" ? "程序自动" : "Agent"}${tag.confidence == null ? "" : ` · 置信度 ${Math.round(tag.confidence * 100)}%`}`}><span className="tag-chip-name">{tag.name}</span><ActionIcon variant="subtle" size="xs" aria-label={`移除标签 ${tag.name}`} disabled={!detailsReady || busy} onClick={() => void removeTag(tag.name)}><X size={14} aria-hidden="true" /></ActionIcon></span>)}</div> : <div className="tag-empty">尚未添加标签</div>}</div>
+          <div className="inspector-section tags-section"><div className="section-title">标签 <ActionIcon variant="subtle" size="sm" className="add-tag" aria-label="添加用户标签" title="添加用户标签" disabled={!detailsReady || busy} onClick={() => void addTag()}><Plus size={15} aria-hidden="true" /></ActionIcon></div>{currentDetails?.status === "failed" ? <Alert color="red" title="标签与关系读取失败" role="alert">{currentDetails.error}<Button disabled={busy} onClick={() => setSelectedDetailsRevision((value) => value + 1)}>重试详情</Button></Alert> : !detailsReady ? <div className="tag-empty" role="status">正在加载标签与关系…</div> : assetTags.length ? <div className="tag-list">{assetTags.map((tag) => {
+            const armed = armedTagRemoval?.assetId === selected.id && armedTagRemoval.name === tag.name;
+            return <UnstyledButton className={`tag-chip ${tag.source}${armed ? " pending-removal" : ""}`} key={`${tag.name}-${tag.source}`} aria-pressed={armed} aria-label={`${armed ? "确认移除" : "移除"}标签 ${tag.name}`} title={armed ? "再次点击移除此标签；点击其他位置或按 Esc 取消" : `来源：${tag.source === "user" ? "手动" : tag.source === "parser" ? "程序自动" : "Agent"}${tag.confidence == null ? "" : ` · 置信度 ${Math.round(tag.confidence * 100)}%`} · 点击后再次确认移除`} disabled={!detailsReady || busy || removingTag} onClick={() => void removeTag(tag.name)} onBlur={() => setArmedTagRemoval((current) => current?.assetId === selected.id && current.name === tag.name ? null : current)} onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); setArmedTagRemoval(null); } }}><span className="tag-chip-name">{tag.name}</span><X size={14} aria-hidden="true" /></UnstyledButton>;
+          })}</div> : <div className="tag-empty">尚未添加标签</div>}</div>
           {assetRelations.length > 0 && <div className="inspector-section relation-section"><div className="section-title">关系与版本 <span className="relation-count">{assetRelations.length}</span></div><div className="relation-list">{assetRelations.map((relation) => {
             const otherPath = selected.id === relation.sourceAsset ? relation.reason.target_path : relation.reason.source_path;
             const otherName = typeof otherPath === "string" ? otherPath.split(/[\\/]/).pop() : (selected.id === relation.sourceAsset ? relation.targetAsset : relation.sourceAsset).slice(0, 8);

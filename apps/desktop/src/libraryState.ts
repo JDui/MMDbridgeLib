@@ -26,7 +26,7 @@ export function readAssetViewState(key: string): AssetViewState | null {
       || ![value.activeRoot, value.activeDirectory, value.activeSavedFilterId].every((item) => item === null || typeof item === "string")
       || typeof value.favoritesOnly !== "boolean" || typeof value.query !== "string" || typeof value.searchText !== "string"
       || typeof value.scrollTop !== "number" || !Number.isFinite(value.scrollTop) || value.scrollTop < 0
-      || (value.selectedTags !== undefined && (!Array.isArray(value.selectedTags) || value.selectedTags.length > 24 || !value.selectedTags.every((tag) => typeof tag === "string" && tag.length > 0)))
+      || (value.selectedTags !== undefined && (!Array.isArray(value.selectedTags) || !value.selectedTags.every((tag) => typeof tag === "string" && tag.length > 0)))
       || (value.tagMatch !== undefined && !["and", "or"].includes(value.tagMatch))
       || (value.skeletonClass !== undefined && !["all", "standard", "nonstandard", "unknown"].includes(value.skeletonClass))
       || (value.recursiveScope !== undefined && typeof value.recursiveScope !== "boolean")) return null;

@@ -2,9 +2,9 @@
 
 MMDbridgeLib 是一款面向 **Windows 10 / 11** 的本地优先 MMD 资产管理工具，用于集中浏览、预览和整理模型、动作、姿势与场景。它面向已有的本地素材目录建立索引，让散落在文件夹中的资源成为可搜索、可筛选的资产库。
 
-**开发预览 · alpha0.1**：本页介绍当前 `main` 分支。已发布的 alpha0.1 便携包早于部分功能和界面更新，功能、界面和数据结构仍在持续完善。
+**开发预览 · alpha0.2**：本页介绍当前 `main` 分支与 alpha0.2 便携版。功能、界面和数据结构仍在持续完善。
 
-[已发布的 alpha0.1 便携版](https://github.com/JDui/MMDbridgeLib/releases/tag/alpha0.1) · [main 分支便携构建](https://github.com/JDui/MMDbridgeLib/actions/workflows/portable-windows.yml) · [反馈问题与建议](https://github.com/JDui/MMDbridgeLib/issues)
+[alpha0.2 便携版](https://github.com/JDui/MMDbridgeLib/releases/tag/alpha0.2) · [main 分支便携构建](https://github.com/JDui/MMDbridgeLib/actions/workflows/portable-windows.yml) · [反馈问题与建议](https://github.com/JDui/MMDbridgeLib/issues)
 
 ## 界面预览
 
@@ -101,7 +101,7 @@ AgentLink 页面左右分为 **Prompt** 和 **Log**。选择资产类型和已�
 
 MMDbridgeLib 使用 Rust Core、Tauri 和 React。扫描、解析、索引、资源卡及预览数据由同一个 Rust 核心处理，桌面程序与命令行工具共用这些能力。
 
-当前 `main` 便携构建包含桌面程序 `MMDbridgeLib.exe`、命令行工具 `mmdbridge.exe` 和 `skills/mmdbridge-card-manager/`。alpha0.1 已发布包中的桌面程序名为 `mmdbridge-desktop.exe`。
+alpha0.2 与当前 `main` 便携构建包含桌面程序 `MMDbridgeLib.exe`、命令行工具 `mmdbridge.exe` 和 `skills/mmdbridge-card-manager/`。alpha0.1 已发布包中的桌面程序名为 `mmdbridge-desktop.exe`。
 
 桌面程序与 CLI 共用 EXE 所在目录下的 `data/library.sqlite3`。升级时先退出程序，备份并保留原 `data` 目录，再替换 EXE 和配套 Skill；本地索引、标签和收藏继续保存在该目录。资源卡也可能写入素材旁的 `.MMDRCV` 文件。
 

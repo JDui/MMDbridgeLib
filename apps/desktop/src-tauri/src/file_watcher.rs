@@ -71,7 +71,8 @@ fn watch_loop(
                         let changes = if fallback {
                             vec![ScanChange { path: String::new(), kind: ScanChangeKind::Root }]
                         } else {
-                            event.paths.iter().filter(|path| !is_mmdrcv_sidecar(path)).map(|path| {
+                            event.paths.iter().filter(|path| !is_mmdrcv_sidecar(path))
+                            .filter(|path| !is_directory_metadata_event(&event.kind, path)).map(|path| {
                                 let kind = if matches!(&event.kind, EventKind::Remove(_)) {
                                     ScanChangeKind::Removed
                                 } else if path.is_dir() {
@@ -137,7 +138,14 @@ fn watch_loop(
             .collect::<Vec<_>>();
         for root_id in ready {
             let Some(pending) = pending_roots.remove(&root_id) else { continue; };
-            match library.enqueue_scan_changes(&root_id, &pending.changes) {
+            // Rename/overflow events may be our own atomic resource-card writes.
+            // Reuse the durable metadata baseline before requesting a whole-root scan.
+            let result = if pending.changes.iter().any(|change| change.kind == ScanChangeKind::Root) {
+                library.reconcile_root_changes(&root_id)
+            } else {
+                library.enqueue_scan_changes(&root_id, &pending.changes)
+            };
+            match result {
                 Ok(_) => { reported_change_scan_errors.remove(&root_id); }
                 Err(error) => {
                     if matches!(
@@ -303,6 +311,43 @@ fn is_mmdrcv_sidecar(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("mmdrcv"))
+        || path.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+            let name = name.to_ascii_lowercase();
+            name.starts_with(".mmdrcv-") && name.ends_with(".tmp")
+        })
+}
+
+fn is_directory_metadata_event(kind: &EventKind, path: &Path) -> bool {
+    // Child creation/removal is delivered separately. A directory's last-write
+    // update does not imply that its source assets changed.
+    matches!(kind, EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_)))
+        && path.is_dir()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_card_publication_does_not_trigger_indexing() {
+        let directory = std::env::temp_dir().join(format!("mmdbridge-watch-{}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let mut watched = HashMap::new();
+        watched.insert("root".to_owned(), WatchedRoot {
+            path: directory.clone(), path_key: path_key(&directory), recursive: true,
+        });
+        let event = notify::Event::new(EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)))
+            .add_path(directory.join(".MMDRCV-test.tmp"))
+            .add_path(directory.join("model.MMDRCV"));
+        assert!(roots_for_event(&event, &watched).is_empty());
+        assert!(is_directory_metadata_event(&EventKind::Modify(ModifyKind::Any), &directory));
+        assert!(!is_directory_metadata_event(&EventKind::Create(notify::event::CreateKind::Folder), &directory));
+        assert!(!is_directory_metadata_event(&EventKind::Modify(ModifyKind::Any), &directory.join("model.pmx")));
+        let rename = notify::Event::new(EventKind::Modify(ModifyKind::Name(notify::event::RenameMode::Both)))
+            .add_path(directory.join("old.pmx")).add_path(directory.join("new.pmx"));
+        assert!(roots_for_event(&rename, &watched).contains("root"));
+        std::fs::remove_dir(&directory).unwrap();
+    }
 }
 
 fn path_key(path: &Path) -> String {

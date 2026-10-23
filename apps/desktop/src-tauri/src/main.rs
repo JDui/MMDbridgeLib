@@ -5,7 +5,7 @@ mod file_watcher;
 use mmdbridge_core::{
     Asset, AssetCursor, AssetOperationJournalEntry, AssetOperationPlan, AssetPage,
     AssetRelation, AssetTag, AssetType, CoreError, FilterExpr, Library, RelationRefreshReport,
-    Root, SavedFilter, ScanState, TagMutation,
+    Root, SavedFilter, ScanState, TagMutation, TagCount,
     ThumbnailConcurrencySettings, AutoTagSettings, AgentLinkServer, AgentLinkScope, AgentLinkSnapshot,
 };
 use serde::Serialize;
@@ -631,6 +631,11 @@ async fn tags_list(state: State<'_, CoreState>) -> Result<Vec<String>, ApiError>
 }
 
 #[tauri::command]
+async fn tags_summary(state: State<'_, CoreState>, asset_type: Option<AssetType>) -> Result<Vec<TagCount>, ApiError> {
+    read_core(state.0.clone(), move |library| library.list_tag_counts(asset_type)).await
+}
+
+#[tauri::command]
 async fn thumbnail_regenerate(state: State<'_, CoreState>, asset_id: String) -> Result<serde_json::Value, ApiError> {
     read_core(state.0.clone(), move |library| library.regenerate_thumbnail(&asset_id)).await
 }
@@ -890,6 +895,7 @@ fn main() {
             agentlink_new_session,
             library_background_start,
             tags_list,
+            tags_summary,
             thumbnail_regenerate,
             thumbnails_regenerate_all,
             roots_list,

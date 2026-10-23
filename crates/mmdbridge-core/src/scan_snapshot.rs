@@ -178,6 +178,11 @@ mod tests {
         library.connection().unwrap().execute("DELETE FROM scan_changes WHERE root_id=?1", [&root.id]).unwrap();
         assert!(library.reconcile_root_changes(&root.id).unwrap().is_none());
         assert_eq!(library.list_scan_states().unwrap()[0].status, "Paused");
+        // Publishing a card updates the parent directory but must not change
+        // the source baseline, including during rename/overflow reconciliation.
+        std::fs::write(temp.join("素材/.MMDRCV-test.tmp"), b"card").unwrap();
+        std::fs::rename(temp.join("素材/.MMDRCV-test.tmp"), temp.join("素材/model.MMDRCV")).unwrap();
+        assert!(library.reconcile_root_changes(&root.id).unwrap().is_none());
         let initial = capture(&library, &root).unwrap();
         std::fs::write(&texture, b"changed texture").unwrap();
         std::fs::remove_file(&source).unwrap();

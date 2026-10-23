@@ -17,7 +17,7 @@ use crate::{
     types::{
         Asset, AssetCursor, AssetDirectory, AssetPage, AssetTag, AssetType, CardResult,
         CardValidation, DirectoryPage, FilterExpr, Root, SavedFilter, ScanReport, ScanState,
-        TagMutation,
+        TagMutation, TagCount,
     },
 };
 
@@ -48,7 +48,7 @@ impl Library {
     pub(crate) fn backing_database_path(&self) -> Option<PathBuf> {
         self.database_path.as_deref().map(|path| path.to_path_buf())
     }
-    const SCHEMA_VERSION: i64 = 17;
+    const SCHEMA_VERSION: i64 = 18;
 
     fn check_schema_version(connection: &Connection) -> CoreResult<i64> {
         let version = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -698,6 +698,15 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        if schema_version < 18 {
+            connection.execute_batch(
+                "BEGIN;
+                 CREATE INDEX IF NOT EXISTS idx_cards_revision_check ON cards(status,renderer_revision,asset_id);
+                 CREATE INDEX IF NOT EXISTS idx_assets_revision_check ON assets(id,asset_type,retired_format,visibility);
+                 PRAGMA user_version = 18;
+                 COMMIT;",
+            )?;
+        }
         Ok(())
     }
 
@@ -714,10 +723,11 @@ impl Library {
         let mut outdated = Vec::new();
         progress(LibraryOpenProgress { step: 6, phase: "检查缩略图版本".to_owned(), detail: "只读取缓存版本，不重新渲染".to_owned(), completed: Some(0), total: Some(total) });
         {
-            // One streaming pass, instead of three scans over large card manifests.
+            // Both covering indexes exclude large manifests and asset metadata.
             let mut statement = connection.prepare(
                 "SELECT c.asset_id,c.status,c.renderer_revision,a.asset_type,a.retired_format,a.visibility
-                 FROM cards c JOIN assets a ON a.id=c.asset_id")?;
+                 FROM cards c INDEXED BY idx_cards_revision_check
+                 JOIN assets a INDEXED BY idx_assets_revision_check ON a.id=c.asset_id")?;
             let mut rows = statement.query([])?;
             let mut checked = 0;
             while let Some(row) = rows.next()? {
@@ -786,6 +796,18 @@ impl Library {
              JOIN assets a ON a.id=at.asset_id WHERE a.retired_format=0 AND a.visibility='normal'
              ORDER BY t.name COLLATE NOCASE")?;
         statement.query_map([], |row| row.get(0))?.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn list_tag_counts(&self, asset_type: Option<AssetType>) -> CoreResult<Vec<TagCount>> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT t.name,COUNT(DISTINCT a.id) FROM tags t
+             JOIN asset_tags at ON at.tag_id=t.id JOIN assets a ON a.id=at.asset_id
+             WHERE a.retired_format=0 AND a.visibility='normal'
+               AND (?1 IS NULL OR a.asset_type=?1)
+             GROUP BY t.id ORDER BY t.name COLLATE NOCASE")?;
+        statement.query_map([asset_type.map(AssetType::as_str)], |row| Ok(TagCount { name: row.get(0)?, count: row.get::<_, i64>(1)? as usize }))?
+            .collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
     pub fn regenerate_thumbnail(&self, asset_id: &str) -> CoreResult<serde_json::Value> {
@@ -2605,11 +2627,11 @@ mod storage_tests {
         let path = directory.join("future.sqlite3");
         {
             let connection = Connection::open(&path).unwrap();
-            connection.execute_batch("CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES ('preserve'); PRAGMA user_version=17;").unwrap();
+            connection.execute_batch("CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES ('preserve'); PRAGMA user_version=19;").unwrap();
         }
-        assert!(matches!(Library::open(&path), Err(CoreError::UnsupportedDatabaseVersion { found: 17, supported: 16 })));
+        assert!(matches!(Library::open(&path), Err(CoreError::UnsupportedDatabaseVersion { found: 19, supported: 18 })));
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 17);
+        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 19);
         assert_eq!(connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)).unwrap(), "delete");
         assert_eq!(connection.query_row("SELECT value FROM sentinel", [], |row| row.get::<_, String>(0)).unwrap(), "preserve");
         assert_eq!(connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
@@ -2628,7 +2650,7 @@ mod storage_tests {
         ).unwrap();
         library.initialize_schema().unwrap();
         let connection = library.connection().unwrap();
-        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 17);
+        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), Library::SCHEMA_VERSION);
         assert_eq!(connection.query_row("SELECT value_json FROM settings WHERE key='fixture'", [], |row| row.get::<_, String>(0)).unwrap(), "42");
         assert_eq!(connection.query_row("SELECT status,claim_owner FROM jobs WHERE id='old'", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))).unwrap(), ("Failed".to_owned(), None));
     }
@@ -2699,6 +2721,20 @@ mod storage_tests {
         let filtered = library.list_asset_page_with_filters(None, None, None, false, None, 10, None, None, true, None, Some(multi)).unwrap();
         assert_eq!(filtered.items[0].id, "b");
         assert_eq!(library.list_tag_names().unwrap(), ["blue", "dress"]);
+        assert_eq!(library.list_tag_counts(None).unwrap(), [
+            TagCount { name: "blue".to_owned(), count: 3 },
+            TagCount { name: "dress".to_owned(), count: 1 },
+        ]);
+        library.connection().unwrap().execute("UPDATE assets SET asset_type='motion' WHERE id='c'", []).unwrap();
+        assert_eq!(library.list_tag_counts(Some(AssetType::Model)).unwrap()[0].count, 2);
+        assert_eq!(library.list_tag_counts(Some(AssetType::Motion)).unwrap(), [TagCount { name: "blue".to_owned(), count: 1 }]);
+        assert!(library.list_tag_counts(Some(AssetType::Scene)).unwrap().is_empty());
+        library.connection().unwrap().execute("UPDATE assets SET asset_type='model' WHERE id='c'", []).unwrap();
+        library.connection().unwrap().execute("UPDATE assets SET visibility='auxiliary' WHERE id='b'", []).unwrap();
+        assert_eq!(library.list_tag_counts(None).unwrap(), [TagCount { name: "blue".to_owned(), count: 2 }]);
+        library.connection().unwrap().execute("UPDATE assets SET retired_format=1 WHERE id IN ('a','c')", []).unwrap();
+        assert!(library.list_tag_counts(None).unwrap().is_empty());
+        library.connection().unwrap().execute("UPDATE assets SET visibility='normal',retired_format=0", []).unwrap();
         let mut progress = Vec::new();
         assert_eq!(library.mark_outdated_thumbnails_with_progress(&mut |item| progress.push(item)).unwrap(), 1);
         assert!(progress.iter().any(|item| item.phase == "检查缩略图版本" && item.completed == Some(2) && item.total == Some(2)));
@@ -2769,6 +2805,12 @@ mod storage_tests {
         assert!(checked_all);
         assert!(!library.list_asset_page(None, None, None, false, None, 1, None, None, true).unwrap().items.is_empty());
         println!("ready in {}ms", started.elapsed().as_millis());
+        drop(library);
+        let reopened = std::time::Instant::now();
+        Library::open_with_progress(&path, &mut |progress| {
+            println!("reopen {}ms {}", reopened.elapsed().as_millis(), progress.phase);
+        }).unwrap();
+        println!("reopened in {}ms", reopened.elapsed().as_millis());
     }
 
     #[test]

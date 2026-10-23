@@ -33,5 +33,5 @@ pub use types::{
     Asset, AssetCursor, AssetDirectory, AssetListItem, AssetPage, AssetRelation, AssetTag,
     AssetType, CardResult, CardValidation, DirectoryPage, FilterExpr, FilterField, FilterOperator,
     RelationRefreshReport, Root, SavedFilter, ScanChange, ScanChangeKind, ScanReport, ScanState,
-    TagMutation,
+    TagMutation, TagCount,
 };
