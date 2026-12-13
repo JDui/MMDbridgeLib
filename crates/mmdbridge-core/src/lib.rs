@@ -2,10 +2,12 @@ mod cards;
 mod auto_tags;
 mod agent_link;
 mod database;
+mod display_labels;
 mod error;
 mod filters;
 mod jobs;
 mod motion_view;
+mod motion_compat;
 mod model_io;
 mod operations;
 mod parser;
@@ -21,7 +23,7 @@ mod types;
 
 pub use database::{Library, LibraryOpenProgress};
 pub use auto_tags::{AutoTagSettings, SubjectColor, SubjectPalette};
-pub use agent_link::{AgentLinkServer, AgentLinkScope, AgentLinkSnapshot, AgentLinkEvent, agent_link_request};
+pub use agent_link::{AgentLinkServer, AgentLinkScope, AgentLinkSnapshot, AgentLinkEvent, AgentLinkControl, agent_link_request};
 pub use error::{CoreError, CoreResult};
 pub use operations::{
     AssetOperationAsset, AssetOperationDependencySnapshot, AssetOperationJournalEntry,

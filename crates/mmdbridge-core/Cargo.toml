@@ -8,6 +8,7 @@ license.workspace = true
 blake3.workspace = true
 bytemuck.workspace = true
 chrono.workspace = true
+encoding_rs.workspace = true
 glam.workspace = true
 image.workspace = true
 mmd-anim-format.workspace = true

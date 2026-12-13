@@ -604,6 +604,18 @@ pub(crate) fn create_with_cached_thumbnail(
     create_checked(library, &asset.id, Some(preview_webp), Some(render_report), Some(asset), true)
 }
 
+fn card_metadata_snapshot(metadata: &serde_json::Value) -> serde_json::Value {
+    let mut snapshot = metadata.clone();
+    if let Some(fields) = snapshot.as_object_mut() {
+        // These fields are added by asset listing for presentation or relation display;
+        // they are not parsed source metadata or thumbnail inputs.
+        fields.remove("display_name");
+        fields.remove("source_display_name");
+        fields.remove("paired_camera_path");
+    }
+    snapshot
+}
+
 fn create_checked(
     library: &Library,
     asset_id: &str,
@@ -617,8 +629,9 @@ fn create_checked(
     }
     let mut context = load_context(library, asset_id)?;
     if expected_asset.is_some_and(|asset| asset.fingerprint != context.fingerprint
-        || Path::new(&asset.primary_source) != context.source_path || asset.metadata != context.metadata) {
-        return Err(CoreError::Card("资产在缩略图生成期间发生变化，请重新生成".to_owned()));
+        || Path::new(&asset.primary_source) != context.source_path
+        || card_metadata_snapshot(&asset.metadata) != context.metadata) {
+        return Err(CoreError::ThumbnailSnapshotChanged);
     }
     if reuse_thumbnail && context.current_renderer_revision.as_deref() == Some(REFRESH_REQUESTED_REVISION) {
         return Err(CoreError::Card("缩略图已请求重新渲染，请等待预览完成后再同步资源卡".to_owned()));
@@ -726,10 +739,10 @@ fn create_checked(
         favorite: context.is_favorite,
         thumbnail: preview_webp.map(|_| ManifestThumbnail {
             file: "preview.webp".to_owned(),
-            width: 1024,
-            height: 1024,
+            width: render_report.as_ref().map_or(1024, |report| report.width),
+            height: render_report.as_ref().map_or(1024, |report| report.height),
             format: "webp".to_owned(),
-            quality: 50,
+            quality: render_report.as_ref().map_or(50, |report| report.quality),
             render_report,
         }),
         created_at,
@@ -917,7 +930,6 @@ pub(crate) fn read_thumbnail(library: &Library, asset_id: &str) -> CoreResult<Op
         || card.manifest.asset_type != context.asset_type
         || card.manifest.source.fingerprint != context.fingerprint
         || card.manifest.generator.name != "MMDbridgeLib"
-        || card.manifest.generator.version != env!("CARGO_PKG_VERSION")
         || !thumbnail_version_current(library, context.asset_type, &card)?
     {
         return Ok(None);
@@ -1152,13 +1164,11 @@ fn read_card(path: &Path) -> CoreResult<ReadCard> {
     let preview_webp = match &manifest.thumbnail {
         Some(thumbnail) => {
             if thumbnail.file != "preview.webp"
-                || thumbnail.width != 1024
-                || thumbnail.height != 1024
+                || !matches!((thumbnail.width, thumbnail.height, thumbnail.quality), (1024, 1024, 50) | (512, 512, 45))
                 || !thumbnail.format.eq_ignore_ascii_case("webp")
-                || thumbnail.quality != 50
             {
                 return Err(CoreError::Card(
-                    "缩略图规格必须为 1024×1024 WebP、quality 50".to_owned(),
+                    "缩略图规格必须为 512×512 WebP quality 45，或兼容的 1024×1024 quality 50".to_owned(),
                 ));
             }
             if !has_preview_entry {
@@ -1167,7 +1177,9 @@ fn read_card(path: &Path) -> CoreResult<ReadCard> {
                 ));
             }
             let preview = read_entry(&mut archive, "preview.webp", MAX_PREVIEW_BYTES)?;
-            validate_webp(&preview)?;
+            if validate_webp(&preview)? != (thumbnail.width, thumbnail.height) {
+                return Err(CoreError::Card("WebP 实际尺寸与 manifest 不一致".to_owned()));
+            }
             Some(preview)
         }
         None if has_preview_entry => {
@@ -1434,7 +1446,7 @@ fn windows_move_file(source: &Path, target: &Path, replace: bool) -> std::io::Re
     }
 }
 
-fn validate_webp(bytes: &[u8]) -> CoreResult<()> {
+fn validate_webp(bytes: &[u8]) -> CoreResult<(u32, u32)> {
     if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
         return Err(CoreError::Card("缩略图不是有效的 WebP 容器".to_owned()));
     }
@@ -1445,7 +1457,15 @@ fn validate_webp(bytes: &[u8]) -> CoreResult<()> {
     if bytes.len() as u64 > MAX_PREVIEW_BYTES {
         return Err(CoreError::Card("缩略图超过 32 MiB 上限".to_owned()));
     }
-    Ok(())
+    // Inspect the bitstream without decoding its pixel buffer. A small archive
+    // must not be able to hand an oversized/animated image to the WebView.
+    let features = webp::BitstreamFeatures::new(bytes)
+        .ok_or_else(|| CoreError::Card("WebP 图像头无效".to_owned()))?;
+    let dimensions = (features.width(), features.height());
+    if features.has_animation() || !matches!(dimensions, (512, 512) | (1024, 1024)) {
+        return Err(CoreError::Card("WebP 必须为 512×512 或 1024×1024 静态缩略图".to_owned()));
+    }
+    Ok(dimensions)
 }
 
 fn fingerprint_file(path: &Path) -> CoreResult<String> {
@@ -1671,7 +1691,7 @@ mod tests {
         ).unwrap();
         let rendered = library.inspect_asset("a").unwrap();
         library.connection().unwrap().execute("UPDATE assets SET fingerprint='after' WHERE id='a'", []).unwrap();
-        assert!(matches!(create_for_asset(&library, &rendered, None, None), Err(CoreError::Card(message)) if message.contains("缩略图生成期间")));
+        assert!(matches!(create_for_asset(&library, &rendered, None, None), Err(CoreError::ThumbnailSnapshotChanged)));
     }
 
     #[test]
@@ -1683,7 +1703,7 @@ mod tests {
                WHERE asset_id='a' AND key='parsed'"#, [],
         ).unwrap();
         assert!(matches!(create_for_asset(&library, &rendered, None, None),
-            Err(CoreError::Card(message)) if message.contains("缩略图生成期间")));
+            Err(CoreError::ThumbnailSnapshotChanged)));
         assert_eq!(library.inspect_asset("a").unwrap().fingerprint, rendered.fingerprint);
     }
 
@@ -1722,6 +1742,10 @@ mod tests {
             connection.execute("UPDATE metadata SET value_json='invalid JSON' WHERE asset_id='a'", []).unwrap();
         }
         assert_eq!(read_thumbnail(&library, "a").unwrap().unwrap().as_slice(), &*preview);
+        // An application release does not invalidate compatible rendered pixels.
+        manifest["generator"]["version"] = Value::String("0.1.0-pre-alpha.2".to_owned());
+        write_fixture(&manifest);
+        assert_eq!(read_thumbnail(&library, "a").unwrap().unwrap().as_slice(), &*preview);
         library.connection().unwrap().execute("UPDATE assets SET fingerprint='changed' WHERE id='a'", []).unwrap();
         assert!(read_thumbnail(&library, "a").unwrap().is_none());
         library.connection().unwrap().execute("UPDATE assets SET fingerprint=?1 WHERE id='a'", [&fingerprint]).unwrap();
@@ -1738,6 +1762,14 @@ mod tests {
         let resolved = fs::canonicalize(&directory).unwrap();
         assert!(resolved.starts_with(fs::canonicalize(std::env::temp_dir()).unwrap()));
         fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn thumbnail_bitstream_rejects_unexpected_dimensions_without_decoding() {
+        let wide = webp::Encoder::from_rgba(&vec![190; 2048 * 4], 2048, 1).encode(45.0);
+        assert!(wide.len() < 4096);
+        assert!(validate_webp(&wide).is_err());
+        assert!(validate_webp(b"RIFF\x04\0\0\0WEBP").is_err());
     }
 
     #[test]
@@ -1776,6 +1808,15 @@ mod tests {
         assert_eq!(verify(&library, &asset.id).unwrap().status, "CardValid");
         assert!(cached_thumbnail(&library, &asset.id, settings).unwrap().is_some());
         assert_eq!(library.list_asset_tags(&asset.id).unwrap()[0].name, "手动标签");
+        let smaller = webp::Encoder::from_rgba(&vec![190u8; 512 * 512 * 4], 512, 512).encode(45.0);
+        let smaller_report = ThumbnailRenderReport { width: 512, height: 512, quality: 45, ..report.clone() };
+        create_for_asset(&library, &tagged, Some(&smaller), Some(&smaller_report)).unwrap();
+        assert_eq!(verify(&library, &asset.id).unwrap().status, "CardValid");
+        let (cached, report) = cached_thumbnail(&library, &asset.id, settings).unwrap().unwrap();
+        assert_eq!(cached, smaller.to_vec());
+        assert_eq!((report.width, report.height, report.quality), (512, 512, 45));
+        create(&library, &asset.id, None, None).unwrap();
+        assert_eq!(read_thumbnail(&library, &asset.id).unwrap().unwrap(), smaller.to_vec());
         let card_path = PathBuf::from(verify(&library, &asset.id).unwrap().card_path.unwrap());
         let previous_card = fs::read(&card_path).unwrap();
         library.connection().unwrap().execute_batch(

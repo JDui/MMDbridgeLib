@@ -22,10 +22,15 @@ use crate::{CoreError, CoreResult};
 
 #[path = "thumbnail_framing.rs"]
 mod framing;
+#[path = "thumbnail_compat.rs"]
+mod compatibility;
+use compatibility::{sanitize_render_input, skeleton_preview};
 
-const WIDTH: u32 = 1024;
-const HEIGHT: u32 = 1024;
-const QUALITY: f32 = 50.0;
+// Encoding policy applies to newly rendered cards. Keep the renderer revision:
+// existing 1024px cards remain usable until explicitly refreshed.
+const WIDTH: u32 = 512;
+const HEIGHT: u32 = 512;
+const QUALITY: f32 = 45.0;
 pub(crate) const RENDERER_VERSION: &str = "0.6.1";
 pub(crate) const PREVIEW_SETTINGS_VERSION: &str = "front-minus-z-down5-subject-surface-msaa-v10";
 pub(crate) const SCENE_PREVIEW_SETTINGS_VERSION: &str = "scene-center-165cm-down5-wide-camera-msaa-v5";
@@ -272,7 +277,7 @@ pub(crate) fn render_file_with_progress(
     let bytes = read_source(path)?;
     let mut input = if extension.eq_ignore_ascii_case("pmx") {
         let model = parse_pmx_model(&bytes)
-            .map_err(|error| CoreError::ThumbnailRender(format!("PMX 解析失败：{error}")))?;
+            .map_err(|error| CoreError::from_pmx_parse_error(&bytes, error))?;
         if !progress("Parsing", 0.20) {
             return Err(CoreError::ThumbnailCancelled);
         }
@@ -293,12 +298,12 @@ pub(crate) fn render_file_with_progress(
     if scene_asset {
         input.scene_view = true;
     }
-    drop(parse_permit);
+    drop(bytes);
     if !progress("Rendering", 0.40) {
         return Err(CoreError::ThumbnailCancelled);
     }
     let renderer = renderer()?;
-    renderer.render(path, input, progress)
+    renderer.render(path, input, parse_permit, progress)
 }
 
 pub(crate) fn motion_preview_settings_version(model_path: &Path) -> CoreResult<String> {
@@ -485,8 +490,10 @@ pub(crate) fn render_vpd_motion_file_with_progress(
         render_input_from_pmx_with_pose(&model_bytes, &model, Some(&pose), None, None)?
     };
     input.diagnostics.push("MotionPreview:VPD".to_owned());
-    drop(parse_permit);
-    render_motion_input_with_progress(preview_model_path, input, None, progress)
+    drop(pose);
+    drop(model_bytes);
+    drop(motion_bytes);
+    render_motion_input_with_progress(preview_model_path, input, None, parse_permit, progress)
 }
 
 pub(crate) fn render_vmd_motion_file_with_progress(
@@ -527,6 +534,7 @@ pub(crate) fn render_vmd_motion_file_with_progress(
     let vmd = mmd_anim_format::vmd::parse_vmd_shared_context(&motion_bytes)
         .map_err(|error| CoreError::ThumbnailRender(format!("VMD 解析失败：{error}")))?;
     let mut animation = vmd.import_result().clone();
+    let compatibility_diagnostics = crate::motion_compat::sanitize_vmd_animation(&mut animation);
     let imported = crate::model_io::import_model_runtime(&model_bytes)
         .map_err(|error| CoreError::ThumbnailRender(format!("模型骨架解析失败：{error}")))?;
     let total_bone_frames = animation.bone_keyframes.len();
@@ -601,6 +609,7 @@ pub(crate) fn render_vmd_motion_file_with_progress(
     input
         .diagnostics
         .push(format!("MotionPreview:VMD:{preview_frame}"));
+    input.diagnostics.extend(compatibility_diagnostics);
     input.diagnostics.push(format!(
         "AppliedVmdBoneTracks:{}",
         sample.bone_samples().len()
@@ -624,21 +633,30 @@ pub(crate) fn render_vmd_motion_file_with_progress(
             .diagnostics
             .push("VmdHasNoModelMotionChannels:camera-preview".to_owned());
     }
-    drop(parse_permit);
-    render_motion_input_with_progress(preview_model_path, input, Some(preview_frame), progress)
+    // RenderInput owns the evaluated geometry. Do not retain the original model,
+    // VMD, imported runtime and sampled clip while waiting for the GPU/encoder.
+    drop(sample);
+    drop(clip);
+    drop(imported);
+    drop(animation);
+    drop(vmd);
+    drop(model_bytes);
+    drop(motion_bytes);
+    render_motion_input_with_progress(preview_model_path, input, Some(preview_frame), parse_permit, progress)
 }
 
 fn render_motion_input_with_progress(
     preview_model_path: &Path,
     input: RenderInput,
     preview_frame: Option<u32>,
+    parse_permit: thumbnail_concurrency::StagePermit,
     progress: &mut dyn FnMut(&str, f64) -> bool,
 ) -> CoreResult<GeneratedThumbnail> {
     if !progress("Rendering", 0.40) {
         return Err(CoreError::ThumbnailCancelled);
     }
     let renderer = renderer()?;
-    let mut generated = renderer.render(preview_model_path, input, progress)?;
+    let mut generated = renderer.render(preview_model_path, input, parse_permit, progress)?;
     generated.report.preview_settings_version =
         motion_preview_settings_version(preview_model_path)?;
     generated.report.preview_frame = preview_frame;
@@ -657,6 +675,9 @@ fn render_input_from_pmx_with_pose(
     camera: Option<mmd_anim_format::vmd::VmdCameraState>,
 ) -> CoreResult<RenderInput> {
     let geometry = &model.geometry;
+    if geometry.positions.is_empty() || geometry.indices.is_empty() {
+        return skeleton_preview(model.skeleton.bones.iter().map(|bone| (Vec3::from_array(bone.position), bone.parent_index)).collect());
+    }
     let mut diagnostics = model
         .diagnostics
         .iter()
@@ -735,7 +756,7 @@ fn render_input_from_pmx_with_pose(
             vertex_color_mode: if material.flags.vertex_color { 2 } else { 0 },
         })
         .collect::<Vec<_>>();
-    let vertices = skin_vertices(
+    let mut vertices = skin_vertices(
         bytes,
         model,
         pose,
@@ -746,6 +767,11 @@ fn render_input_from_pmx_with_pose(
         &mut materials,
         &mut diagnostics,
     )?;
+    // Keep malformed source vertices out of the preview rather than inventing
+    // coordinates at the origin. The finite triangles are retained below.
+    for (vertex, source) in vertices.iter_mut().zip(geometry.positions.chunks_exact(3)) {
+        if source.iter().any(|value| !value.is_finite()) { vertex.position = Vec3::NAN; }
+    }
     for material in &model.materials {
         if material.flags.vertex_color
             && geometry
@@ -764,7 +790,7 @@ fn render_input_from_pmx_with_pose(
             diagnostics.push(format!("MissingSubTextureUv:{}", material.name)); material.sphere_mode = 0;
         }
     }
-    Ok(RenderInput {
+    sanitize_render_input(RenderInput {
         vertices,
         uvs,
         sphere_uvs,
@@ -779,6 +805,9 @@ fn render_input_from_pmx_with_pose(
 }
 
 fn render_input_from_pmd(model: &PmdParsedModel) -> CoreResult<RenderInput> {
+    if model.geometry.vertices.is_empty() || model.geometry.indices.is_empty() {
+        return skeleton_preview(model.skeleton.bones.iter().map(|bone| (Vec3::from_array(bone.position), bone.parent_index)).collect());
+    }
     let mut diagnostics = model
         .diagnostics
         .iter()
@@ -789,14 +818,8 @@ fn render_input_from_pmd(model: &PmdParsedModel) -> CoreResult<RenderInput> {
         .geometry
         .vertices
         .iter()
-        .enumerate()
-        .map(|(index, vertex)| {
+        .map(|vertex| {
             let position = Vec3::from_array(vertex.position);
-            if !position.is_finite() {
-                return Err(CoreError::ThumbnailRender(format!(
-                    "PMD 顶点 {index} 包含无效坐标"
-                )));
-            }
             let normal = Vec3::from_array(vertex.normal);
             let normal = if normal.is_finite() && normal.length_squared() > 1.0e-12 {
                 normal.normalize()
@@ -956,7 +979,7 @@ fn render_input_from_pmd(model: &PmdParsedModel) -> CoreResult<RenderInput> {
     if materials.is_empty() {
         diagnostics.push("MissingMaterial: using fallback material".to_owned());
     }
-    Ok(RenderInput {
+    sanitize_render_input(RenderInput {
         sphere_uvs: uvs.clone(),
         vertices,
         uvs,
@@ -975,6 +998,7 @@ fn render_input_from_pmd_with_pose(
     camera: Option<mmd_anim_format::vmd::VmdCameraState>,
 ) -> CoreResult<RenderInput> {
     let mut input = render_input_from_pmd(model)?;
+    if input.diagnostics.iter().any(|item| item == "SkeletonOnlyRestPreview") { return Ok(input); }
     let imported = crate::model_io::import_model_runtime(bytes).map_err(CoreError::ThumbnailRender)?;
     let mut runtime = RuntimeInstance::new(Arc::new(imported.model));
     runtime.evaluate_rest_pose();
@@ -1038,7 +1062,7 @@ fn render_input_from_pmd_with_pose(
     }
     input.camera = camera;
     input.diagnostics.push("PmdMotionPreview:Bones:IK:VertexMorphs:NoPhysics".to_owned());
-    Ok(input)
+    sanitize_render_input(input)
 }
 
 fn skin_vertices(
@@ -1076,9 +1100,6 @@ fn skin_vertices(
         ));
     }
 
-    if geometry.positions.iter().any(|value| !value.is_finite()) {
-        return Err(CoreError::ThumbnailRender("PMX 顶点包含非有限坐标".to_owned()));
-    }
     let (imported, corrections) = match import_pmx_runtime_compatible(bytes) {
         Ok(value) => value,
         Err(error) if vpd_pose.is_none() && vmd_pose.is_none() => {
@@ -1959,7 +1980,7 @@ impl GpuRenderer {
     // Reuse only unmapped, completed targets; concurrent renders take distinct slots.
     fn create_targets(&self) -> RenderTargets {
         let target = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("MMDbridge 1024 thumbnail target"),
+            label: Some("MMDbridge thumbnail target"),
             size: wgpu::Extent3d {
                 width: WIDTH,
                 height: HEIGHT,
@@ -2011,10 +2032,14 @@ impl GpuRenderer {
         &self,
         source_path: &Path,
         input: RenderInput,
+        parse_permit: thumbnail_concurrency::StagePermit,
         progress: &mut dyn FnMut(&str, f64) -> bool,
     ) -> CoreResult<GeneratedThumbnail> {
         let render_permit =
             thumbnail_concurrency::acquire(ThumbnailStage::Render, || progress("Rendering", 0.40))?;
+        // Backpressure: parsed meshes waiting for a render slot still count
+        // against the parse limit, rather than accumulating in all 24 workers.
+        drop(parse_permit);
         let RenderInput {
             vertices: source_vertices,
             uvs,
@@ -2121,6 +2146,9 @@ impl GpuRenderer {
             &texture_alpha,
             &mut diagnostics,
         )?;
+        let vertex_count = source_vertices.len();
+        let material_count = materials.len();
+        drop((source_vertices, uvs, sphere_uvs, indices, material_ranges, materials, gpu_vertices, subject_weights, texture_alpha));
         let targets = self.targets.lock().map_err(|_| CoreError::LockPoisoned)?.pop();
         let targets = targets.unwrap_or_else(|| self.create_targets());
         let target = &targets.target;
@@ -2236,6 +2264,7 @@ impl GpuRenderer {
         }
         drop(mapped);
         readback.unmap();
+        drop((material_bind_groups, vertex_buffer, index_buffer));
         drop(texture_resources);
         // Failed readbacks are dropped instead of returning them to the pool.
         self.targets.lock().map_err(|_| CoreError::LockPoisoned)?.push(targets);
@@ -2248,7 +2277,7 @@ impl GpuRenderer {
         }
         let preview_webp = webp::Encoder::from_rgba(&rgba, WIDTH, HEIGHT)
             .encode_simple(false, QUALITY)
-            .map_err(|error| CoreError::ThumbnailRender(format!("WebP Q50 编码失败：{error:?}")))?
+            .map_err(|error| CoreError::ThumbnailRender(format!("WebP Q{QUALITY} 编码失败：{error:?}")))?
             .to_vec();
         let subject_palette = (!scene_view).then(|| crate::auto_tags::subject_palette(&rgba, WIDTH, HEIGHT, &diagnostics));
         if !progress("Encoding", 0.98) {
@@ -2278,9 +2307,9 @@ impl GpuRenderer {
                 antialiasing_samples: self.sample_count,
                 preview_frame: None,
                 triangle_count: source_triangle_count,
-                material_count: materials.len(),
+                material_count,
                 texture_count,
-                vertex_count: source_vertices.len(),
+                vertex_count,
                 diagnostics,
                 subject_palette,
             },

@@ -6,7 +6,7 @@ import { OrbitControls } from "./vendor/OrbitControls.js";
 import { parsePreview } from "./ModelViewer";
 import { toUiError } from "./uiError";
 import { sphereCameraDistance } from "./previewCamera";
-import { loadViewerTextures, setMaterialAlpha, setMaterialCentre, sortTransparentMaterials } from "./viewerRendering";
+import { useViewerClock, loadViewerTextures, setMaterialAlpha, setMaterialCentre, sortTransparentMaterials } from "./viewerRendering";
 import { createFrameRequestQueue, type FrameRequestQueue } from "./frameRequests";
 import { writePreference } from "./preferences";
 import { MATCAP_PRESETS, MATCAP_PREFERENCE, readViewerPreset, createMatcapAppearance, type MatcapAppearance, type MatcapPreset } from "./viewerPresets";
@@ -19,6 +19,8 @@ type MotionFrame = { frame: number; maxFrame: number; modelPath: string; boneMat
 type CameraMode = "orbit" | "own" | "paired";
 
 export default function MotionViewer({ asset, onClose }: { asset: MotionAsset; onClose: () => void }) {
+  const displayName = typeof asset.metadata.display_name === "string" ? asset.metadata.display_name : asset.name;
+  const clock = useViewerClock();
   const host = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<{ renderer: any; scene: any; camera: any; ortho: any; controls: any; mesh: any;
     bones: any[]; textures: any[]; appearance: MatcapAppearance | null; resizeObserver: ResizeObserver } | null>(null);
@@ -79,6 +81,7 @@ export default function MotionViewer({ asset, onClose }: { asset: MotionAsset; o
     });
     view.mesh.updateMatrixWorld(true);
     lastCamera.current = value;
+    clock.request();
     applyCamera(value);
     frameRef.current = value.frame;
     maxFrameRef.current = value.maxFrame;
@@ -139,18 +142,28 @@ export default function MotionViewer({ asset, onClose }: { asset: MotionAsset; o
       camera.aspect = element.clientWidth / element.clientHeight;
       camera.updateProjectionMatrix();
       renderer.setSize(element.clientWidth, element.clientHeight);
+      clock.request();
       if (lastCamera.current) applyCamera(lastCamera.current);
     };
     const resizeObserver = new ResizeObserver(resize);
     resizeObserver.observe(element);
     sceneRef.current = { renderer, scene, camera, ortho, controls, mesh: null, bones: [], textures: [], appearance: null, resizeObserver };
     resize();
-    renderer.setAnimationLoop((time: number) => {
-      if (playingRef.current && maxFrameRef.current > 0 && !queue.pending) {
-        if (time - lastTick.current >= 1000 / (30 * speedRef.current)) {
-          lastTick.current = time;
-          void requestFrame(frameRef.current >= maxFrameRef.current ? 0 : frameRef.current + 1);
+    controls.addEventListener("change", clock.request);
+    // VMD is sampled at 30 fps. Keep fractional time across display refreshes.
+    // Never queue missed frames behind an in-flight Rust evaluation.
+    let playbackTimer = 0;
+    clock.attach((time) => {
+      window.clearTimeout(playbackTimer);
+      if (playingRef.current && maxFrameRef.current > 0) {
+        const interval = 1000 / (30 * speedRef.current);
+        if (!lastTick.current || time - lastTick.current > 500) lastTick.current = time;
+        const steps = Math.floor((time - lastTick.current) / interval);
+        if (steps > 0 && !queue.pending) {
+          lastTick.current += steps * interval;
+          void requestFrame((frameRef.current + steps) % (maxFrameRef.current + 1));
         }
+        playbackTimer = window.setTimeout(clock.request, Math.max(1, interval - (time - lastTick.current) - 8));
       }
       const active = sceneRef.current;
       if (!active) return;
@@ -247,7 +260,7 @@ export default function MotionViewer({ asset, onClose }: { asset: MotionAsset; o
                 setMaterialAlpha(materials[index], group.color[3], alphaMode);
                 materials[index].needsUpdate = true;
               });
-              active.appearance?.apply(matcapRef.current);
+              active.appearance?.apply(matcapRef.current); clock.request();
             } finally { URL.revokeObjectURL(url); }
           } catch (reason) { console.warn("动作预览贴图加载失败", texturePath, reason); }
         });
@@ -257,7 +270,9 @@ export default function MotionViewer({ asset, onClose }: { asset: MotionAsset; o
       disposed = true; playingRef.current = false;
       queue.dispose();
       if (frameQueue.current === queue) frameQueue.current = null;
-      renderer.setAnimationLoop(null);
+      window.clearTimeout(playbackTimer);
+      clock.stop();
+      controls?.removeEventListener("change", clock.request);
       resizeObserver.disconnect();
       controls.dispose();
       const active = sceneRef.current;
@@ -289,14 +304,14 @@ export default function MotionViewer({ asset, onClose }: { asset: MotionAsset; o
     } else if (lastCamera.current) applyCamera(lastCamera.current);
   }
 
-  return <Modal.Root opened onClose={onClose} withinPortal={false} centered xOffset={20} yOffset={20} size={1240} zIndex={250} padding={0} transitionProps={{ duration: 150 }}><Modal.Overlay backgroundOpacity={0.72} blur={6} /><Modal.Content className="viewer-modal-content" aria-label={`${asset.name} VMD 3D 预览`}><Modal.Body p={0} className={"motion-viewer-window"}><header className="model-viewer-header"><div><span className="model-viewer-eyebrow">动作预览</span><h2>{asset.name}</h2><small title={asset.primarySource}>{asset.primarySource}</small></div><div className="model-viewer-header-actions"><label className="viewer-preset-select">Matcap<NativeSelect aria-label="动作 Matcap 预设" value={matcap} disabled={loading || !!error} onChange={(event) => { const value = event.target.value as MatcapPreset; matcapRef.current = value; setMatcap(value); writePreference(MATCAP_PREFERENCE, value); }}>{MATCAP_PRESETS.map((preset) => <option key={preset.value} value={preset.value}>{preset.label}</option>)}</NativeSelect></label><ActionIcon variant="subtle" size="sm" className="model-viewer-close" aria-label="关闭动作预览" onClick={onClose}>×</ActionIcon></div></header><div className="motion-viewer-stage" ref={host}>
+  return <Modal.Root opened onClose={onClose} withinPortal={false} centered xOffset={20} yOffset={20} size={1240} zIndex={250} padding={0} transitionProps={{ duration: 150 }}><Modal.Overlay backgroundOpacity={0.72} blur={6} /><Modal.Content className="viewer-modal-content" aria-label={`${displayName} VMD 3D 预览`}><Modal.Body p={0} className={"motion-viewer-window"}><header className="model-viewer-header"><div><span className="model-viewer-eyebrow">动作预览</span><h2>{displayName}</h2><small title={asset.primarySource}>{asset.primarySource}</small></div><div className="model-viewer-header-actions"><label className="viewer-preset-select">Matcap<NativeSelect aria-label="动作 Matcap 预设" value={matcap} disabled={loading || !!error} onChange={(event) => { const value = event.target.value as MatcapPreset; matcapRef.current = value; setMatcap(value); writePreference(MATCAP_PREFERENCE, value); }}>{MATCAP_PRESETS.map((preset) => <option key={preset.value} value={preset.value}>{preset.label}</option>)}</NativeSelect></label><ActionIcon variant="subtle" size="sm" className="model-viewer-close" aria-label="关闭动作预览" onClick={onClose}>×</ActionIcon></div></header><div className="motion-viewer-stage" ref={host}>
         {loading && <div className="model-viewer-message">正在加载预览模型和 VMD 轨道…</div>}
         {error && <div className="model-viewer-message model-viewer-error">{error}</div>}
       </div><footer className="motion-viewer-timeline">
         <Button disabled={loading || !!error} onClick={() => { playingRef.current = !playingRef.current; setPlaying(playingRef.current); lastTick.current = 0; }}>{playing ? "暂停" : "播放"}</Button>
         <Slider thumbLabel="VMD 时间轴"  min={0} max={Math.max(1, maxFrame)} step={1} value={frame} disabled={loading || !!error} onChange={(value) => { playingRef.current = false; setPlaying(false); void requestFrame(value); }} />
         <span>{frame} / {maxFrame} 帧</span>
-        <NativeSelect aria-label="播放速度" value={speed} onChange={(event) => { const next = Number(event.target.value); speedRef.current = next; setSpeed(next); }}><option value={0.5}>0.5×</option><option value={1}>1×</option><option value={2}>2×</option></NativeSelect>
+        <NativeSelect aria-label="播放速度" value={speed} onChange={(event) => { const next = Number(event.target.value); speedRef.current = next; lastTick.current = 0; setSpeed(next); }}><option value={0.5}>0.5×</option><option value={1}>1×</option><option value={2}>2×</option></NativeSelect>
         <NativeSelect aria-label="镜头视角" value={cameraMode} onChange={(event) => changeCamera(event.target.value as CameraMode)}><option value="orbit">自由视角</option>{hasOwnCamera && <option value="own">VMD 镜头</option>}{hasPairedCamera && <option value="paired">配套镜头</option>}</NativeSelect>
       </footer><div className="motion-viewer-note">骨骼与 IK 连续播放；SDEF/QDEF 在实时查看中使用线性蒙皮近似，顶点与材质 Morph 尚未实时显示。</div></Modal.Body></Modal.Content></Modal.Root>;
 }

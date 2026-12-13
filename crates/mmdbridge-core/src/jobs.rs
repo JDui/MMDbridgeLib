@@ -19,6 +19,10 @@ use crate::{CoreError, CoreResult, Library};
 const MAX_WORKERS: usize = 24;
 const TERMINAL_STATUSES: [&str; 3] = ["Completed", "Failed", "Cancelled"];
 
+pub(crate) const LATEST_THUMBNAIL_JOBS: &str = "WITH latest_thumbnail_jobs AS (
+    SELECT id,ROW_NUMBER() OVER (PARTITION BY asset_id ORDER BY updated_at DESC,created_at DESC,id DESC) current_rank
+    FROM jobs WHERE kind='thumbnail')";
+
 static WORKER: OnceLock<Result<Arc<ThumbnailQueue>, String>> = OnceLock::new();
 static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -190,31 +194,49 @@ pub(crate) fn cancel_job(library: &Library, job_id: &str) -> CoreResult<bool> {
 }
 
 pub(crate) fn retry_job(library: &Library, job_id: &str) -> CoreResult<Value> {
-    let (id, priority, queued) = reserve_retry(library, job_id)?;
-    if !queued { return get_job(library, &id); }
+    retry_job_inner(library, job_id, false)
+}
+
+fn retry_job_inner(library: &Library, job_id: &str, failed_only: bool) -> CoreResult<Value> {
+    let (id, priority, queued) = reserve_retry_expected(library, job_id, failed_only)?;
+    if !queued {
+        let mut job = get_job(library, &id)?;
+        job["queued"] = Value::Bool(false);
+        return Ok(job);
+    }
     let task = new_task(library.clone(), id.clone(), priority);
     if let Err(error) = worker_queue().and_then(|queue| queue.try_enqueue_many(vec![task]).map_err(CoreError::ThumbnailQueue)) {
         update_terminal(library, &id, "Failed", &error.to_string())?;
         return Err(error);
     }
-    get_job(library, &id)
+    let mut job = get_job(library, &id)?;
+    job["queued"] = Value::Bool(true);
+    Ok(job)
 }
 
+#[cfg(test)]
 fn reserve_retry(library: &Library, job_id: &str) -> CoreResult<(String, i64, bool)> {
+    reserve_retry_expected(library, job_id, false)
+}
+
+fn reserve_retry_expected(library: &Library, job_id: &str, failed_only: bool) -> CoreResult<(String, i64, bool)> {
     let mut connection = library.connection()?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let job: Option<(String, i64, String)> = {
+    let job: Option<(String, i64, String, String, String)> = {
         transaction
             .query_row(
-                "SELECT asset_id,priority,status FROM jobs WHERE id=?1 AND kind='thumbnail'",
+                "SELECT asset_id,priority,status,created_at,updated_at FROM jobs WHERE id=?1 AND kind='thumbnail'",
                 [job_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .optional()?
     };
-    let Some((asset_id, priority, status)) = job else {
+    let Some((asset_id, priority, status, created_at, updated_at)) = job else {
         return Err(CoreError::JobNotFound(job_id.to_owned()));
     };
+    if failed_only && status != "Failed" {
+        return Err(CoreError::ThumbnailQueue("任务已不再处于失败状态，请刷新后重试".to_owned()));
+    }
     if crate::operations::is_asset_operation_active_on(&transaction, &asset_id)? {
         return Err(CoreError::ThumbnailQueue(
             "该资产正在执行文件操作，暂时不能重试缩略图任务".to_owned(),
@@ -226,6 +248,17 @@ fn reserve_retry(library: &Library, job_id: &str) -> CoreResult<(String, i64, bo
             "只能重试 Failed 或 Cancelled 任务，当前状态为 {status}"
         )));
     }
+    // A confirmed failure can become obsolete while a newer task completes.
+    // Recheck under the reservation's write transaction, including direct retries.
+    let newer: Option<(String, i64)> = transaction.query_row(
+        "SELECT id,priority FROM jobs WHERE asset_id=?1 AND kind='thumbnail'
+         AND (updated_at>?2 OR (updated_at=?2 AND created_at>?3)
+              OR (updated_at=?2 AND created_at=?3 AND id>?4))
+         ORDER BY updated_at DESC,created_at DESC,id DESC LIMIT 1",
+        params![asset_id, updated_at, created_at, job_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    ).optional()?;
+    if let Some((id, priority)) = newer { return Ok((id, priority, false)); }
     let visible: bool = transaction.query_row(
         "SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1 AND retired_format=0 AND visibility='normal')",
         [&asset_id], |row| row.get(0),
@@ -237,6 +270,34 @@ fn reserve_retry(library: &Library, job_id: &str) -> CoreResult<(String, i64, bo
     )?;
     transaction.commit()?;
     Ok((job_id.to_owned(), priority, true))
+}
+
+pub(crate) fn failed_thumbnail_job_ids(library: &Library) -> CoreResult<Vec<String>> {
+    let connection = library.connection()?;
+    let mut statement = connection.prepare(&format!("{LATEST_THUMBNAIL_JOBS}
+        SELECT j.id FROM jobs j JOIN latest_thumbnail_jobs latest ON latest.id=j.id AND latest.current_rank=1
+        JOIN assets a ON a.id=j.asset_id AND a.retired_format=0 AND a.visibility='normal'
+        WHERE j.kind='thumbnail' AND j.status='Failed' ORDER BY j.created_at,j.id"))?;
+    let rows = statement.query_map([], |row| row.get(0))?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+}
+
+pub(crate) fn retry_failed_jobs(library: &Library, job_ids: &[String]) -> CoreResult<Value> {
+    let (mut queued, mut skipped, mut failed) = (0, 0, 0);
+    let mut seen = std::collections::HashSet::new();
+    for id in job_ids {
+        if !seen.insert(id) { continue; }
+        match get_job(library, id) {
+            Ok(job) if job["kind"] == "thumbnail" && job["status"] == "Failed" => {},
+            _ => { skipped += 1; continue; }
+        }
+        match retry_job_inner(library, id, true) {
+            Ok(job) if job["queued"] == true => queued += 1,
+            Ok(_) => skipped += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    Ok(serde_json::json!({"queued":queued,"skipped":skipped,"failed":failed}))
 }
 
 pub(crate) fn wait_for_job(
@@ -356,11 +417,45 @@ fn run_claimed_task(task: ThumbnailTask) {
                 "当前队列渲染器支持 PMX 模型/场景、PMD 场景，以及配置了 Motion Preview Model 的 VMD/VPD 动作".to_owned(),
             ));
         }
-        library.create_card_with_thumbnail_progress(&asset_id, &mut |status, progress| {
-            update_progress(&library, &job_id, status, progress).unwrap_or(false)
-                && !is_cancelled(&library, &job_id).unwrap_or(true)
-        })
+        let mut snapshot_retries = 0;
+        let mut database_retries = 0;
+        loop {
+            let mut progress_error = None;
+            let mut result = library.create_card_with_thumbnail_progress(&asset_id, &mut |status, progress| {
+                match update_progress(&library, &job_id, status, progress) {
+                    Ok(true) => match is_cancelled(&library, &job_id) {
+                        Ok(cancelled) => !cancelled,
+                        Err(error) => { progress_error = Some(error); false }
+                    },
+                    Ok(false) => false,
+                    Err(error) => { progress_error = Some(error); false }
+                }
+            });
+            if let Some(error) = progress_error { result = Err(error); }
+            if result.as_ref().is_err_and(|error| error.is_database_contention()) && database_retries < 2 {
+                database_retries += 1;
+                if is_cancelled(&library, &job_id)? { return Err(CoreError::ThumbnailCancelled); }
+                thread::sleep(Duration::from_millis(100 * database_retries));
+                continue;
+            }
+            if result.as_ref().is_err_and(|error| error.is_thumbnail_snapshot_change())
+                && snapshot_retries == 0
+            {
+                snapshot_retries += 1;
+                if !update_progress(&library, &job_id, "Parsing", 0.02)?
+                    || is_cancelled(&library, &job_id)?
+                {
+                    return Err(CoreError::ThumbnailCancelled);
+                }
+                continue;
+            }
+            return result;
+        }
     });
+    finish_job(&library, &job_id, result.map(|_| ()))
+}
+
+fn finish_job(library: &Library, job_id: &str, result: CoreResult<()>) {
     match result {
         Ok(_) => {
             if is_cancelled(&library, &job_id).unwrap_or(true) {
@@ -370,7 +465,10 @@ fn run_claimed_task(task: ThumbnailTask) {
         }
         Err(error) => {
             if !is_cancelled(&library, &job_id).unwrap_or(true) {
-                let _ = update_terminal(&library, &job_id, "Failed", &error.to_string());
+                let status = if matches!(error, CoreError::ThumbnailCancelled) { "Cancelled" } else { "Failed" };
+                let code = match &error { CoreError::InvalidModelSource { code, .. } => Some(*code), _ => None };
+                let details = serde_json::json!({"message":error.to_string(),"code":code,"recoverable":error.is_recoverable()});
+                let _ = update_terminal_details(&library, &job_id, status, &details);
             }
         }
     }
@@ -385,15 +483,21 @@ fn update_progress(
     let now = Utc::now().to_rfc3339();
     let connection = library.connection()?;
     let progress = progress.clamp(0.0, 1.0);
-    let current: Option<(String, f64)> = connection.query_row(
-        "SELECT status,progress FROM jobs WHERE id=?1 AND kind='thumbnail'
+    let current: Option<(String, f64, String)> = connection.query_row(
+        "SELECT status,progress,updated_at FROM jobs WHERE id=?1 AND kind='thumbnail'
          AND status NOT IN ('Completed','Failed','Cancelled','Cancelling')",
-        [job_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        [job_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     ).optional()?;
-    let Some((current_status, current_progress)) = current else { return Ok(false); };
+    let Some((current_status, current_progress, updated_at)) = current else { return Ok(false); };
     // Stage permits poll cancellation every 100 ms. Waiting is not new
-    // progress: avoid a durable SQLite write from every waiting worker.
-    if current_status == status && current_progress == progress { return Ok(true); }
+    // progress: avoid a durable SQLite write from every waiting worker. Coalesce
+    // small same-stage updates to reduce contention with concurrent scans.
+    let update_age_ms = chrono::DateTime::parse_from_rfc3339(&updated_at)
+        .ok()
+        .map(|updated| Utc::now().timestamp_millis().saturating_sub(updated.timestamp_millis()));
+    let progress_was_recently_persisted = update_age_ms.is_some_and(|age| (0..200).contains(&age));
+    if current_status == status && (current_progress == progress
+        || (progress < 1.0 && progress_was_recently_persisted)) { return Ok(true); }
     let changed = connection.execute(
         "UPDATE jobs SET status=?1,progress=?2,updated_at=?3
          ,claim_owner=CASE WHEN ?1='Completed' THEN NULL ELSE claim_owner END
@@ -415,12 +519,16 @@ fn claim_job(library: &Library, job_id: &str) -> CoreResult<bool> {
 }
 
 fn update_terminal(library: &Library, job_id: &str, status: &str, message: &str) -> CoreResult<()> {
+    update_terminal_details(library, job_id, status, &serde_json::json!({"message":message}))
+}
+
+fn update_terminal_details(library: &Library, job_id: &str, status: &str, details: &Value) -> CoreResult<()> {
     let now = Utc::now().to_rfc3339();
     let connection = library.connection()?;
     connection.execute(
-        "UPDATE jobs SET status=?1,error_json=json_object('message',?2),updated_at=?3,claim_owner=NULL
+        "UPDATE jobs SET status=?1,error_json=?2,updated_at=?3,claim_owner=NULL
          WHERE id=?4 AND status NOT IN ('Completed','Failed','Cancelled','Cancelling')",
-        params![status, message, now, job_id],
+        params![status, details.to_string(), now, job_id],
     )?;
     Ok(())
 }
@@ -493,6 +601,99 @@ mod tests {
                     ('b','r','model','B','/models/b.pmx','/models','now','now','now'),
                     ('c','r','model','C','/models/c.pmx','/models','now','now','now');"
         ).unwrap();
+    }
+
+    #[test]
+    fn latest_job_lookup_preserves_null_assets_ties_and_visibility() {
+        let library = Library::in_memory().unwrap(); seed(&library);
+        library.connection().unwrap().execute_batch(
+            "INSERT INTO jobs(id,asset_id,kind,status,created_at,updated_at) VALUES
+             ('a1','a','thumbnail','Failed','1','1'),
+             ('a2','a','thumbnail','Completed','1','1'),
+             ('null1',NULL,'thumbnail','Failed','1','1'),
+             ('null2',NULL,'thumbnail','Completed','1','1'),
+             ('hidden','b','thumbnail','Failed','1','1'),
+             ('other','a','scan','Completed','1','1');
+             UPDATE assets SET visibility='auxiliary' WHERE id='b';"
+        ).unwrap();
+        let jobs = library.list_jobs().unwrap();
+        for (id, expected) in [("a1",false),("a2",true),("null1",false),("null2",true),("hidden",false),("other",true)] {
+            assert_eq!(jobs.iter().find(|job| job["id"] == id).unwrap()["is_current"], expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn compatibility_cancellation_is_terminal_without_counting_as_failure() {
+        let library = Library::in_memory().unwrap(); seed(&library);
+        let (id, _) = reserve_thumbnail(&library, "a", 0).unwrap();
+        finish_job(&library, &id, Err(CoreError::ThumbnailCancelled));
+        assert_eq!(get_job(&library, &id).unwrap()["status"], "Cancelled");
+        let (next, created) = reserve_thumbnail(&library, "a", 0).unwrap();
+        assert!(created); assert_ne!(id,next);
+        finish_job(&library, &next, Err(CoreError::ThumbnailRender("invalid mesh".into())));
+        assert_eq!(get_job(&library, &next).unwrap()["status"], "Failed");
+    }
+
+    #[test]
+    fn residual_failure_snapshot_covers_all_assets_and_excludes_other_states() {
+        let library = Library::in_memory().unwrap();
+        seed(&library);
+        let mut ids = Vec::new();
+        for index in 0..105 {
+            let asset_id = format!("failed-{index}");
+            library.connection().unwrap().execute(
+                "INSERT INTO assets(id,root_id,asset_type,name,primary_source,asset_directory,created_at,updated_at,last_seen_at)
+                 VALUES (?1,'r','model',?1,?2,'/models','now','now','now')", params![asset_id,format!("/models/{asset_id}.pmx")],
+            ).unwrap();
+            let (id, _) = reserve_thumbnail(&library, &asset_id, 0).unwrap();
+            update_terminal(&library, &id, "Failed", "fixture").unwrap();
+            ids.push(id);
+        }
+        let (cancelled, _) = reserve_thumbnail(&library, "b", 0).unwrap();
+        update_terminal(&library, &cancelled, "Cancelled", "fixture").unwrap();
+        let (completed, _) = reserve_thumbnail(&library, "c", 0).unwrap();
+        update_terminal(&library, &completed, "Completed", "").unwrap();
+        let snapshot = failed_thumbnail_job_ids(&library).unwrap();
+        assert_eq!(snapshot.len(), 105);
+        assert!(!snapshot.contains(&cancelled));
+        assert!(!snapshot.contains(&completed));
+        // A task that changes state after confirmation must not be retried.
+        library.connection().unwrap().execute("UPDATE jobs SET status='Cancelled' WHERE id=?1", [&ids[0]]).unwrap();
+        assert!(reserve_retry_expected(&library, &ids[0], true).is_err());
+        let result = retry_failed_jobs(&library, &[ids[0].clone(), cancelled, completed, "missing".into()]).unwrap();
+        assert_eq!(result, serde_json::json!({"queued":0,"skipped":4,"failed":0}));
+        assert_eq!(get_job(&library, &ids[0]).unwrap()["status"], "Cancelled");
+    }
+
+    #[test]
+    fn residual_failure_history_and_confirmation_races_do_not_regenerate_recovered_assets() {
+        let library = Library::in_memory().unwrap(); seed(&library);
+        library.connection().unwrap().execute_batch(
+            "INSERT INTO jobs(id,asset_id,kind,status,created_at,updated_at) VALUES
+             ('old-a','a','thumbnail','Failed','1','1'),
+             ('done-a','a','thumbnail','Completed','2','2'),
+             ('old-b','b','thumbnail','Failed','1','1'),
+             ('failed-b','b','thumbnail','Failed','2','2');"
+        ).unwrap();
+        assert_eq!(failed_thumbnail_job_ids(&library).unwrap(), vec!["failed-b"]);
+        let listed = library.list_jobs().unwrap();
+        assert_eq!(listed[0]["id"], "failed-b");
+        assert_eq!(listed.iter().find(|job| job["id"] == "old-a").unwrap()["is_current"], false);
+        assert_eq!(library.job_summary().unwrap()["Failed"], 3);
+        let result = retry_failed_jobs(&library, &["old-a".into(),"old-b".into()]).unwrap();
+        assert_eq!(result, serde_json::json!({"queued":0,"skipped":2,"failed":0}));
+        // Completion after the failure snapshot was confirmed must win atomically.
+        library.connection().unwrap().execute_batch(
+            "INSERT INTO jobs(id,asset_id,kind,status,created_at,updated_at)
+             VALUES ('done-b','b','thumbnail','Completed','3','3');"
+        ).unwrap();
+        assert_eq!(reserve_retry_expected(&library, "failed-b", true).unwrap(), ("done-b".into(),0,false));
+        assert!(failed_thumbnail_job_ids(&library).unwrap().is_empty());
+        let (id, _) = reserve_thumbnail(&library, "c", 0).unwrap();
+        finish_job(&library, &id, Err(CoreError::InvalidModelSource { code:"ModelSourceTruncated",message:"restore source".into() }));
+        let job = get_job(&library, &id).unwrap();
+        assert_eq!(job["error"]["code"], "ModelSourceTruncated");
+        assert_eq!(job["error"]["recoverable"], false);
     }
 
     #[test]

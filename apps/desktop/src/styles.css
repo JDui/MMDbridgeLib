@@ -2619,6 +2619,16 @@ button:focus-visible {
 .agentlink-heading { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
 .agentlink-heading h1 { margin: 0; font-size: 26px; font-weight: 650; letter-spacing: -.6px; }
 .agentlink-heading p { margin: 7px 0 0; color: var(--text-3); font-size: 12px; }
+.agentlink-completion { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 18px; border: 1px solid color-mix(in srgb, var(--library-success) 35%, var(--line)); border-radius: 12px; background: color-mix(in srgb, var(--library-success) 7%, var(--panel)); }
+.agentlink-completion strong { color: var(--library-success); font-size: 13px; }
+.agentlink-completion p { margin: 6px 0 0; color: var(--text-2); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.agentlink-completion > div { min-width: 0; }
+.agentlink-completion > button { flex-shrink: 0; }
+.app-shell:has(.agentlink-page[data-status="active"])::after { content: ""; position: fixed; inset: 1px; padding: 2px; border-radius: 8px; background: linear-gradient(120deg, #76a9ed, #b298de, #df9fb1, #dcc590, #8bcbb8, #76a9ed); mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0); mask-composite: exclude; pointer-events: none; z-index: 10000; opacity: .65; animation: agentlink-frame-breathe 4.8s ease-in-out infinite; }
+.app-shell:has(.agentlink-page[data-animate="false"])::after { animation-play-state: paused; }
+@keyframes agentlink-frame-breathe { 50% { opacity: .3; } }
+@media (prefers-reduced-motion: reduce) { .app-shell:has(.agentlink-page)::after { animation: none; } }
+html[data-library-motion="off"] .app-shell:has(.agentlink-page)::after { animation: none; }
 .agentlink-session-controls { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
 .agentlink-status { text-transform: none; font-weight: 500; height: 28px; }
 .agentlink-status-dot { position: relative; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-right: 7px; }

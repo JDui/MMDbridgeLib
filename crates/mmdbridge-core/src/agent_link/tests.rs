@@ -94,8 +94,50 @@ fn live_session_identifies_logs_and_requires_synced_cards_before_finish() {
     f.rpc("agent-finish",json!({"summary":"完成 1 项，保留当前预览"})).unwrap();
     let state=f.server.as_ref().unwrap().snapshot().unwrap();
     assert_eq!(state.status,"finished");assert_eq!(state.percent,Some(100));
+    assert!(f.rpc("agent-identify",json!({"name":"Codex"})).is_err(),"completion requires a fresh session");
     assert!(state.events.iter().any(|event|event.operation=="agent-tags"));
     assert!(!serde_json::to_string(&state).unwrap().contains("\"token\""));
+}
+
+#[test]
+fn termination_control_is_independent_idempotent_and_bound_to_the_session() {
+    let f=Fixture::new();let server=f.server.as_ref().unwrap();f.connect();
+    let session=server.snapshot().unwrap().session_id;
+    let business=server.inner.lock().unwrap();
+    let stop=server.request_stop().unwrap();
+    assert_eq!(stop.status,"requested");
+    assert_eq!(server.request_stop().unwrap().request_id,stop.request_id);
+    let request=|command:&str| agent_link_request(&f.database(),&session,command,json!({}),Duration::from_secs(2));
+    // Both commands must complete while the business mutex remains locked.
+    assert_eq!(request("agent-control").unwrap()["agentControl"]["status"],"requested");
+    let acknowledgement=request("agent-ack-stop").unwrap();
+    assert_eq!(acknowledgement["agentControl"]["status"],"acknowledged");
+    assert_eq!(request("agent-ack-stop").unwrap(),acknowledgement);
+    drop(business);
+    let snapshot=server.snapshot().unwrap();
+    assert_eq!(snapshot.status,"cancelled");assert_eq!(snapshot.percent,None);
+    assert!(f.rpc("agent-tags",json!({"assetIds":[f.asset],"name":"服装:制服","confidence":0.85})).is_err());
+    assert!(f.rpc("agent-finish",json!({"summary":"不应成功"})).is_err());
+    let restarted=server.new_session().unwrap();
+    assert!(restarted.agent_control.is_none());assert_ne!(restarted.session_id,session);
+    assert!(request("agent-ack-stop").is_err());
+    assert!(f.rpc("agent-control",json!({})).unwrap()["agentControl"].is_null());
+    assert!(f.rpc("agent-ack-stop",json!({})).is_err());
+    // Restart must also work before the first GUI poll materializes cancellation.
+    f.connect();server.request_stop().unwrap();
+    assert_eq!(server.new_session().unwrap().status,"waiting");
+    f.connect();f.rpc("agent-finish",json!({"summary":"新任务完成"})).unwrap();
+}
+
+#[test]
+fn gui_polling_does_not_acknowledge_a_stop_or_replay_terminal_feedback() {
+    let f=Fixture::new();let server=f.server.as_ref().unwrap();f.connect();
+    server.request_stop().unwrap();
+    let first=server.snapshot().unwrap();let second=server.snapshot().unwrap();
+    assert_eq!(second.agent_control.unwrap().status,"requested");
+    assert_eq!(first.revision,second.revision);
+    assert_eq!(second.events.iter().filter(|event|event.operation=="agent-stop").count(),1);
+    assert!(!serde_json::to_string(&first).unwrap().contains("\"token\""));
 }
 
 #[test]

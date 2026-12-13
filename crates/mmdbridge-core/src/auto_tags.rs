@@ -202,6 +202,9 @@ pub(crate) fn apply_palette(library: &Library, asset_id: &str, fingerprint: &str
 // near-background edges and tiny accents are excluded; this describes visible
 // overall colours, never hair/clothing regions or the model's identity.
 pub(crate) fn subject_palette(rgba: &[u8], width: u32, height: u32, diagnostics: &[String]) -> SubjectPalette {
+    if diagnostics.iter().any(|value| value == "SkeletonOnlyRestPreview" || value.starts_with("InvalidGeometryOmitted:")) {
+        return SubjectPalette { algorithm_version: REVISION, status: "incomplete_geometry".to_owned(), sampled_pixels: 0, colors: Vec::new() };
+    }
     let mut palette = SubjectPalette { algorithm_version: REVISION, status: "insufficient_subject".to_owned(), sampled_pixels: 0, colors: Vec::new() };
     if diagnostics.iter().any(|value| value.starts_with("MissingTexture:") || value.starts_with("TextureLoadFailed:")
         || value.contains("TextureBudgetExceeded:") || value.contains("TextureMemoryBudgetExceeded:") || value.starts_with("MissingSphereTexture:")

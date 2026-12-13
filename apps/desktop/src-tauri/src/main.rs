@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod file_watcher;
+mod startup_window;
 
 use mmdbridge_core::{
     Asset, AssetCursor, AssetOperationJournalEntry, AssetOperationPlan, AssetPage,
@@ -13,9 +14,9 @@ use tauri::{Manager, State, ipc::Response};
 
 struct CoreState(Library, std::sync::atomic::AtomicBool, std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<AgentLinkServer>>>>);
 
-async fn agent_link_action(
-    state: State<'_, CoreState>, action: impl FnOnce(&AgentLinkServer) -> Result<AgentLinkSnapshot,CoreError> + Send + 'static,
-) -> Result<AgentLinkSnapshot,ApiError> {
+async fn agent_link_action<T: Send + 'static>(
+    state: State<'_, CoreState>, action: impl FnOnce(&AgentLinkServer) -> Result<T,CoreError> + Send + 'static,
+) -> Result<T,ApiError> {
     let library=state.0.clone();let bridge=state.2.clone();
     read_core(library,move |library| {
         let server={
@@ -40,6 +41,11 @@ async fn agentlink_scope_set(state: State<'_, CoreState>,scope: AgentLinkScope) 
 #[tauri::command]
 async fn agentlink_cancel(state: State<'_, CoreState>) -> Result<AgentLinkSnapshot,ApiError> {
     agent_link_action(state,|server|server.cancel()).await
+}
+
+#[tauri::command]
+async fn agentlink_stop_agent(state: State<'_, CoreState>) -> Result<mmdbridge_core::AgentLinkControl,ApiError> {
+    agent_link_action(state,|server|server.request_stop()).await
 }
 
 #[tauri::command]
@@ -136,9 +142,11 @@ impl From<CoreError> for ApiError {
             CoreError::StorageLimit(_) => "StorageLimit",
             CoreError::ModelPreview(_) => "ModelPreviewError",
             CoreError::ThumbnailRender(_) => "ThumbnailRenderError",
+            CoreError::InvalidModelSource { code, .. } => code,
             CoreError::ThumbnailQueue(_) => "ThumbnailQueueError",
             CoreError::AssetOperation(_) => "AssetOperationError",
             CoreError::ThumbnailCancelled => "ThumbnailCancelled",
+            CoreError::ThumbnailSnapshotChanged => "ThumbnailSnapshotChanged",
             CoreError::JobNotFound(_) => "JobNotFound",
             CoreError::AssetNotFound(_) => "AssetNotFound",
             CoreError::InvalidAssetType(_) => "InvalidAssetType",
@@ -341,96 +349,81 @@ async fn model_preview_texture_file(state: State<'_, CoreState>, model_path: Str
 }
 
 #[tauri::command]
-fn motion_preview_model_get(state: State<'_, CoreState>) -> Result<Option<String>, ApiError> {
-    state.0.motion_preview_model().map_err(Into::into)
+async fn motion_preview_model_get(state: State<'_, CoreState>) -> Result<Option<String>, ApiError> {
+    read_core(state.0.clone(), move |library| library.motion_preview_model()).await
 }
 
 #[tauri::command]
-fn motion_preview_model_set(
+async fn motion_preview_model_set(
     state: State<'_, CoreState>,
     path: Option<String>,
 ) -> Result<Option<String>, ApiError> {
-    state
-        .0
-        .set_motion_preview_model(path.as_deref())
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.set_motion_preview_model(path.as_deref())).await
 }
 
 #[tauri::command]
-fn thumbnail_concurrency_get(
+async fn thumbnail_concurrency_get(
     state: State<'_, CoreState>,
 ) -> Result<ThumbnailConcurrencySettings, ApiError> {
-    state.0.thumbnail_concurrency().map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.thumbnail_concurrency()).await
 }
 
 #[tauri::command]
-fn auto_tag_settings_get(state: State<'_, CoreState>) -> Result<AutoTagSettings, ApiError> {
-    state.0.auto_tag_settings().map_err(Into::into)
+async fn auto_tag_settings_get(state: State<'_, CoreState>) -> Result<AutoTagSettings, ApiError> {
+    read_core(state.0.clone(), move |library| library.auto_tag_settings()).await
 }
 
 #[tauri::command]
-fn auto_tag_settings_set(state: State<'_, CoreState>, settings: AutoTagSettings) -> Result<AutoTagSettings, ApiError> {
-    state.0.set_auto_tag_settings(&settings).map_err(Into::into)
+async fn auto_tag_settings_set(state: State<'_, CoreState>, settings: AutoTagSettings) -> Result<AutoTagSettings, ApiError> {
+    read_core(state.0.clone(), move |library| library.set_auto_tag_settings(&settings)).await
 }
 
 #[tauri::command]
-fn thumbnail_concurrency_set(
+async fn thumbnail_concurrency_set(
     state: State<'_, CoreState>,
     settings: ThumbnailConcurrencySettings,
 ) -> Result<ThumbnailConcurrencySettings, ApiError> {
-    state
-        .0
-        .set_thumbnail_concurrency(&settings)
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.set_thumbnail_concurrency(&settings)).await
 }
 
 #[tauri::command]
-fn asset_operation_plan(
+async fn asset_operation_plan(
     state: State<'_, CoreState>,
     operation: String,
     asset_ids: Vec<String>,
     destination_parent: Option<String>,
     new_name: Option<String>,
 ) -> Result<AssetOperationPlan, ApiError> {
-    state
-        .0
-        .plan_asset_operation(
+    read_core(state.0.clone(), move |library| library.plan_asset_operation(
             &operation,
             &asset_ids,
             destination_parent.as_deref(),
             new_name.as_deref(),
-        )
-        .map_err(Into::into)
+        )).await
 }
 
 #[tauri::command]
-fn asset_operation_execute(
+async fn asset_operation_execute(
     state: State<'_, CoreState>,
     plan: AssetOperationPlan,
 ) -> Result<AssetOperationJournalEntry, ApiError> {
-    state.0.execute_asset_operation(&plan).map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.execute_asset_operation(&plan)).await
 }
 
 #[tauri::command]
-fn operation_journal_list(
+async fn operation_journal_list(
     state: State<'_, CoreState>,
     limit: Option<usize>,
 ) -> Result<Vec<AssetOperationJournalEntry>, ApiError> {
-    state
-        .0
-        .list_operation_journal(limit.unwrap_or(100))
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.list_operation_journal(limit.unwrap_or(100))).await
 }
 
 #[tauri::command]
-fn operation_journal_resolve(
+async fn operation_journal_resolve(
     state: State<'_, CoreState>,
     operation_id: String,
 ) -> Result<bool, ApiError> {
-    state
-        .0
-        .resolve_operation_journal(&operation_id)
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.resolve_operation_journal(&operation_id)).await
 }
 
 #[tauri::command]
@@ -466,6 +459,7 @@ async fn assets_page(
     expression: Option<FilterExpr>,
     cursor: Option<AssetCursor>,
     limit: Option<usize>,
+    sort: Option<String>,
 ) -> Result<AssetPage, ApiError> {
     let page_size = limit.unwrap_or(500);
     let kind = match asset_type {
@@ -480,8 +474,25 @@ async fn assets_page(
         Some(value) => return Err(ApiError::from(CoreError::InvalidAssetType(value.to_owned()))),
     };
     read_core(state.0.clone(), move |library| {
-        library.list_asset_page_with_filters(kind, query.as_deref(), root_id.as_deref(), favorites_only.unwrap_or(false), cursor.as_ref(), page_size, motion_format.as_deref(), directory_path.as_deref(), recursive_scope.unwrap_or(true), filter_id.as_deref(), expression)
+        library.browse_assets(kind, query.as_deref(), root_id.as_deref(), favorites_only.unwrap_or(false), cursor.as_ref(), page_size, motion_format.as_deref(), directory_path.as_deref(), recursive_scope.unwrap_or(true), filter_id.as_deref(), expression, sort.as_deref().unwrap_or("name"))
     }).await
+}
+
+#[tauri::command]
+async fn assets_matching_ids(
+    state: State<'_, CoreState>, asset_ids: Vec<String>, asset_type: Option<String>,
+    motion_format: Option<String>, directory_path: Option<String>, recursive_scope: Option<bool>,
+    query: Option<String>, root_id: Option<String>, favorites_only: Option<bool>,
+    filter_id: Option<String>, expression: Option<FilterExpr>,
+) -> Result<Vec<String>, ApiError> {
+    let kind = asset_type.map(|value| AssetType::parse(&value).ok_or(CoreError::InvalidAssetType(value))).transpose()?;
+    if motion_format.as_deref().is_some_and(|value| !matches!(value, "vmd" | "vpd") || kind != Some(AssetType::Motion)) {
+        return Err(CoreError::InvalidAssetType(motion_format.unwrap()).into());
+    }
+    read_core(state.0.clone(), move |library| library.matching_asset_ids(
+        &asset_ids, kind, query.as_deref(), root_id.as_deref(), favorites_only.unwrap_or(false),
+        motion_format.as_deref(), directory_path.as_deref(), recursive_scope.unwrap_or(true), filter_id.as_deref(), expression,
+    )).await
 }
 
 #[tauri::command]
@@ -604,11 +615,11 @@ async fn card_thumbnail(state: State<'_, CoreState>, asset_id: String) -> Result
 }
 
 #[tauri::command]
-fn card_verify(
+async fn card_verify(
     state: State<'_, CoreState>,
     asset_id: String,
 ) -> Result<mmdbridge_core::CardValidation, ApiError> {
-    state.0.verify_card(&asset_id).map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.verify_card(&asset_id)).await
 }
 
 #[tauri::command]
@@ -646,77 +657,59 @@ async fn thumbnails_regenerate_all(state: State<'_, CoreState>) -> Result<serde_
 }
 
 #[tauri::command]
-fn tag_add(
+async fn tag_add(
     state: State<'_, CoreState>,
     asset_id: String,
     name: String,
     source: Option<String>,
 ) -> Result<TagMutation, ApiError> {
-    state
-        .0
-        .add_asset_tag(&asset_id, &name, source.as_deref().unwrap_or("user"), None)
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.add_asset_tag(&asset_id, &name, source.as_deref().unwrap_or("user"), None)).await
 }
 
 #[tauri::command]
-fn tag_add_batch(
+async fn tag_add_batch(
     state: State<'_, CoreState>,
     asset_ids: Vec<String>,
     name: String,
     source: Option<String>,
 ) -> Result<Vec<TagMutation>, ApiError> {
-    state
-        .0
-        .add_asset_tag_batch(&asset_ids, &name, source.as_deref().unwrap_or("user"), None)
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.add_asset_tag_batch(&asset_ids, &name, source.as_deref().unwrap_or("user"), None)).await
 }
 
 #[tauri::command]
-fn tag_remove(
+async fn tag_remove(
     state: State<'_, CoreState>,
     asset_id: String,
     name: String,
 ) -> Result<TagMutation, ApiError> {
-    state
-        .0
-        .remove_asset_tag(&asset_id, &name)
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.remove_asset_tag(&asset_id, &name)).await
 }
 
 #[tauri::command]
-fn tag_remove_batch(
+async fn tag_remove_batch(
     state: State<'_, CoreState>,
     asset_ids: Vec<String>,
     name: String,
 ) -> Result<Vec<TagMutation>, ApiError> {
-    state
-        .0
-        .remove_asset_tag_batch(&asset_ids, &name)
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.remove_asset_tag_batch(&asset_ids, &name)).await
 }
 
 #[tauri::command]
-fn favorite_set(
+async fn favorite_set(
     state: State<'_, CoreState>,
     asset_id: String,
     favorite: bool,
 ) -> Result<bool, ApiError> {
-    state
-        .0
-        .set_favorite(&asset_id, favorite)
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.set_favorite(&asset_id, favorite)).await
 }
 
 #[tauri::command]
-fn favorite_set_batch(
+async fn favorite_set_batch(
     state: State<'_, CoreState>,
     asset_ids: Vec<String>,
     favorite: bool,
 ) -> Result<usize, ApiError> {
-    state
-        .0
-        .set_favorites_batch(&asset_ids, favorite)
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.set_favorites_batch(&asset_ids, favorite)).await
 }
 
 #[tauri::command]
@@ -744,13 +737,13 @@ async fn relations_list(
 }
 
 #[tauri::command]
-fn relations_refresh(state: State<'_, CoreState>) -> Result<RelationRefreshReport, ApiError> {
-    state.0.rebuild_relations().map_err(Into::into)
+async fn relations_refresh(state: State<'_, CoreState>) -> Result<RelationRefreshReport, ApiError> {
+    read_core(state.0.clone(), move |library| library.rebuild_relations()).await
 }
 
 #[tauri::command]
-fn relation_confirm(state: State<'_, CoreState>, relation_id: String) -> Result<bool, ApiError> {
-    state.0.confirm_relation(&relation_id).map_err(Into::into)
+async fn relation_confirm(state: State<'_, CoreState>, relation_id: String) -> Result<bool, ApiError> {
+    read_core(state.0.clone(), move |library| library.confirm_relation(&relation_id)).await
 }
 
 #[tauri::command]
@@ -759,21 +752,18 @@ async fn filters_list(state: State<'_, CoreState>) -> Result<Vec<SavedFilter>, A
 }
 
 #[tauri::command]
-fn filter_save(
+async fn filter_save(
     state: State<'_, CoreState>,
     filter_id: Option<String>,
     name: String,
     expression: FilterExpr,
 ) -> Result<SavedFilter, ApiError> {
-    state
-        .0
-        .save_filter(filter_id.as_deref(), &name, expression)
-        .map_err(Into::into)
+    read_core(state.0.clone(), move |library| library.save_filter(filter_id.as_deref(), &name, expression)).await
 }
 
 #[tauri::command]
-fn filter_remove(state: State<'_, CoreState>, filter_id: String) -> Result<bool, ApiError> {
-    state.0.remove_saved_filter(&filter_id).map_err(Into::into)
+async fn filter_remove(state: State<'_, CoreState>, filter_id: String) -> Result<bool, ApiError> {
+    read_core(state.0.clone(), move |library| library.remove_saved_filter(&filter_id)).await
 }
 
 #[tauri::command]
@@ -810,22 +800,45 @@ async fn storage_compact(state: State<'_, CoreState>) -> Result<serde_json::Valu
 }
 
 #[tauri::command]
-fn jobs_cancel(state: State<'_, CoreState>, job_id: String) -> Result<bool, ApiError> {
-    state.0.cancel_job(&job_id).map_err(Into::into)
+async fn jobs_cancel(state: State<'_, CoreState>, job_id: String) -> Result<bool, ApiError> {
+    read_core(state.0.clone(), move |library| library.cancel_job(&job_id)).await
 }
 
 #[tauri::command]
-fn jobs_retry(state: State<'_, CoreState>, job_id: String) -> Result<serde_json::Value, ApiError> {
-    state.0.retry_job(&job_id).map_err(Into::into)
+async fn jobs_retry(state: State<'_, CoreState>, job_id: String) -> Result<serde_json::Value, ApiError> {
+    read_core(state.0.clone(), move |library| library.retry_job(&job_id)).await
+}
+
+#[tauri::command]
+async fn jobs_failed_ids(state: State<'_, CoreState>) -> Result<Vec<String>, ApiError> {
+    read_core(state.0.clone(), |library| library.failed_thumbnail_job_ids()).await
+}
+
+#[tauri::command]
+async fn jobs_retry_failed(state: State<'_, CoreState>, job_ids: Vec<String>) -> Result<serde_json::Value, ApiError> {
+    read_core(state.0.clone(), move |library| library.retry_failed_jobs(&job_ids)).await
 }
 
 fn main() {
+    let launch_started = std::time::Instant::now();
+    let startup_window = startup_window::StartupWindow::start();
+    let page_startup = startup_window.clone();
+    let setup_startup = startup_window.clone();
     let result = tauri::Builder::default()
-        .setup(|app| {
+        .on_page_load(move |webview, payload| {
+            if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Finished {
+                // index.html already contains feedback, even before React loads.
+                if let Some(window) = webview.app_handle().get_webview_window("main") {
+                    if window.show().is_ok() { page_startup.finish(); }
+                }
+            }
+        })
+        .setup(move |app| {
+            setup_startup.phase("正在载入界面与资产库…");
             if let (Some(window), Some(icon)) = (app.get_webview_window("main"), app.default_window_icon()) {
                 window.set_icon(icon.clone())?;
             }
-            let started = std::time::Instant::now();
+            let started = launch_started;
             let status = std::sync::Arc::new(std::sync::Mutex::new(StartupStatus {
                 phase: "正在打开本地资产库…".to_owned(), ready: false, error: None,
                 detail: "准备数据库初始化线程".to_owned(), step: 0, completed: None, total: None,
@@ -840,6 +853,10 @@ fn main() {
                         let database = Library::portable_database_path()?;
                         let mut log = std::fs::OpenOptions::new().create(true).write(true).truncate(true)
                             .open(database.with_file_name("startup-progress.log")).ok();
+                        if let Some(log) = log.as_mut() {
+                            use std::io::Write;
+                            let _ = writeln!(log, "{}ms: Windows 窗口与 WebView2 已创建，开始初始化 Core", started.elapsed().as_millis());
+                        }
                         Library::open_with_progress(database, &mut |progress| {
                             let elapsed = started.elapsed().as_millis() as u64;
                             let mut phase_changed = false;
@@ -892,6 +909,7 @@ fn main() {
             agentlink_open,
             agentlink_scope_set,
             agentlink_cancel,
+            agentlink_stop_agent,
             agentlink_new_session,
             library_background_start,
             tags_list,
@@ -931,6 +949,7 @@ fn main() {
             asset_directories,
             asset_directory_page,
             assets_page,
+            assets_matching_ids,
             asset_reveal,
             asset_open_directory,
             asset_inspect,
@@ -961,9 +980,12 @@ fn main() {
             storage_info,
             storage_compact,
             jobs_cancel,
-            jobs_retry
+            jobs_retry,
+            jobs_failed_ids,
+            jobs_retry_failed
         ])
         .run(tauri::generate_context!());
+    startup_window.finish();
     if let Err(error) = result {
         let message = format!("MMDbridgeLib 启动失败：{error}");
         if let Ok(database) = Library::portable_database_path() {

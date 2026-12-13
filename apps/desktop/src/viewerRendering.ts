@@ -1,3 +1,4 @@
+import { useEffect, useMemo } from "react";
 import * as THREE from "./vendor/three.module.js";
 
 // Bound decoding/upload work: a large model must not start every texture at once.
@@ -45,4 +46,32 @@ export function sortTransparentMaterials(renderer: any, camera: () => any) {
   };
   renderer.setTransparentSort((a: any, b: any) =>
     a.groupOrder - b.groupOrder || a.renderOrder - b.renderOrder || depth(b) - depth(a) || a.id - b.id || (a.group?.start ?? 0) - (b.group?.start ?? 0));
+}
+
+// Coalesce texture uploads, input and React commits. Dormant viewers own no RAF.
+export function useViewerClock() {
+  const clock = useMemo(() => {
+    let frame = 0;
+    let draw: ((time: number) => void) | null = null;
+    const request = () => {
+      if (!frame && draw && !document.hidden) frame = requestAnimationFrame((time) => {
+        frame = 0;
+        draw?.(time);
+      });
+    };
+    function attach(render: (time: number) => void) {
+      draw = render;
+      document.addEventListener("visibilitychange", request);
+      request();
+    }
+    function stop() {
+      document.removeEventListener("visibilitychange", request);
+      cancelAnimationFrame(frame);
+      frame = 0;
+      draw = null;
+    }
+    return { request, attach, stop };
+  }, []);
+  useEffect(() => { clock.request(); });
+  return clock;
 }

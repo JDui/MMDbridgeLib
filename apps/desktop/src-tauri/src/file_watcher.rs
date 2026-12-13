@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     path::{Path, PathBuf},
-    sync::mpsc::{self, RecvTimeoutError},
+    sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc::{self, RecvTimeoutError}},
     thread,
     time::{Duration, Instant},
 };
@@ -14,6 +14,8 @@ use tauri::{AppHandle, Emitter};
 const EVENT_DEBOUNCE: Duration = Duration::from_millis(900);
 const ROOT_SYNC_INTERVAL: Duration = Duration::from_secs(2);
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_BUFFERED_EVENTS: usize = 1024;
+const MAX_PENDING_PATHS: usize = 256;
 
 struct WatchedRoot {
     path: PathBuf,
@@ -26,16 +28,41 @@ struct PendingRootChanges {
     changes: Vec<ScanChange>,
 }
 
+impl PendingRootChanges {
+    fn merge(&mut self, changes: Vec<ScanChange>, now: Instant) {
+        // A root snapshot covers every later path. Keep its original deadline
+        // so a continuous event stream cannot postpone reconciliation forever.
+        if self.changes.iter().any(|change| change.kind == ScanChangeKind::Root) { return; }
+        for change in changes {
+            if change.kind == ScanChangeKind::Root || self.changes.len() >= MAX_PENDING_PATHS {
+                self.changes = vec![ScanChange { path: String::new(), kind: ScanChangeKind::Root }];
+                self.changed_at = now;
+                return;
+            }
+            if !self.changes.iter().any(|pending| pending.path == change.path && pending.kind == change.kind) {
+                self.changes.push(change);
+                self.changed_at = now;
+            }
+        }
+    }
+}
+
 pub fn start(app: AppHandle, library: Library) -> io::Result<()> {
-    let (sender, receiver) = mpsc::channel();
+    let (sender, receiver) = mpsc::sync_channel(MAX_BUFFERED_EVENTS);
+    let overflowed = Arc::new(AtomicBool::new(false));
+    let callback_overflow = Arc::clone(&overflowed);
     let watcher = notify::recommended_watcher(move |event| {
-        let _ = sender.send(event);
+        // Never block the native watcher callback. Lost events request a full
+        // metadata reconciliation instead of retaining an unbounded backlog.
+        if matches!(sender.try_send(event), Err(mpsc::TrySendError::Full(_))) {
+            callback_overflow.store(true, Ordering::Release);
+        }
     })
     .map_err(|error| io::Error::other(format!("无法初始化文件监视器：{error}")))?;
 
     thread::Builder::new()
         .name("mmdbridge-file-watcher".to_owned())
-        .spawn(move || watch_loop(app, library, watcher, receiver))
+        .spawn(move || watch_loop(app, library, watcher, receiver, overflowed))
         .map(|_| ())
 }
 
@@ -44,6 +71,7 @@ fn watch_loop(
     library: Library,
     mut watcher: notify::RecommendedWatcher,
     receiver: mpsc::Receiver<notify::Result<notify::Event>>,
+    overflowed: Arc<AtomicBool>,
 ) {
     let mut watched = HashMap::<String, WatchedRoot>::new();
     let mut reported_watch_errors = HashSet::<String>::new();
@@ -88,11 +116,7 @@ fn watch_loop(
                                 changed_at: now,
                                 changes: Vec::new(),
                             });
-                            pending.changed_at = now;
-                            if changes.iter().any(|change| change.kind == ScanChangeKind::Root) {
-                                pending.changes.clear();
-                            }
-                            pending.changes.extend(changes);
+                            pending.merge(changes, now);
                         }
                     }
                 }
@@ -101,14 +125,22 @@ fn watch_loop(
                 eprintln!("MMDbridgeLib 文件监视事件失败：{error}");
                 let now = Instant::now();
                 for root_id in watched.keys() {
-                    pending_roots.insert(root_id.clone(), PendingRootChanges {
-                        changed_at: now,
-                        changes: vec![ScanChange { path: String::new(), kind: ScanChangeKind::Root }],
-                    });
+                    pending_roots.entry(root_id.clone()).or_insert_with(|| PendingRootChanges {
+                        changed_at: now, changes: Vec::new(),
+                    }).merge(vec![ScanChange { path: String::new(), kind: ScanChangeKind::Root }], now);
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
+        }
+
+        if overflowed.swap(false, Ordering::AcqRel) {
+            let now = Instant::now();
+            for root_id in watched.keys() {
+                pending_roots.entry(root_id.clone()).or_insert_with(|| PendingRootChanges {
+                    changed_at: now, changes: Vec::new(),
+                }).merge(vec![ScanChange { path: String::new(), kind: ScanChangeKind::Root }], now);
+            }
         }
 
         if last_root_sync.elapsed() >= ROOT_SYNC_INTERVAL {
@@ -327,6 +359,34 @@ fn is_directory_metadata_event(kind: &EventKind, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_storm_coalesces_without_postponing_root_reconciliation() {
+        let start = Instant::now();
+        let mut pending = PendingRootChanges { changed_at: start, changes: Vec::new() };
+        for index in 0..10_000 {
+            pending.merge(vec![ScanChange { path: format!("{index}.pmx"), kind: ScanChangeKind::File }],
+                start + Duration::from_millis(index as u64));
+            assert!(pending.changes.len() <= MAX_PENDING_PATHS);
+        }
+        assert_eq!(pending.changes.len(), 1);
+        assert_eq!(pending.changes[0].kind, ScanChangeKind::Root);
+        assert_eq!(pending.changed_at, start + Duration::from_millis(MAX_PENDING_PATHS as u64));
+    }
+
+    #[test]
+    fn repeated_file_events_keep_deletes_and_a_bounded_deadline() {
+        let start = Instant::now();
+        let mut pending = PendingRootChanges { changed_at: start, changes: Vec::new() };
+        for index in 0..10_000 {
+            pending.merge(vec![ScanChange { path: "a.pmx".to_owned(), kind: ScanChangeKind::File }],
+                start + Duration::from_millis(index));
+        }
+        assert_eq!(pending.changes.len(), 1);
+        assert_eq!(pending.changed_at, start);
+        pending.merge(vec![ScanChange { path: "a.pmx".to_owned(), kind: ScanChangeKind::Removed }], start);
+        assert_eq!(pending.changes.len(), 2);
+    }
 
     #[test]
     fn resource_card_publication_does_not_trigger_indexing() {

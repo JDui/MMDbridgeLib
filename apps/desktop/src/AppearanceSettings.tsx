@@ -34,7 +34,7 @@ export function AppearanceSettings() {
       { value: "light", label: <span className="appearance-choice"><Sun size={16} aria-hidden="true" />浅色</span> },
       { value: "dark", label: <span className="appearance-choice"><Moon size={16} aria-hidden="true" />深色</span> },
     ]} />
-    <div className="appearance-option"><div><strong>透明效果</strong><span>侧栏和浮层使用磨砂玻璃；关闭后使用实色材质。</span></div><Switch checked={transparency} aria-label="透明效果" onChange={(event) => save("mmdbridge-transparency", event.currentTarget.checked, setTransparency)} /></div>
-    <div className="appearance-option"><div><strong>界面动效</strong><span>悬停与窗口过渡；系统开启减少动态效果时自动停用。</span></div><Switch checked={motion} aria-label="界面动效" onChange={(event) => save("mmdbridge-motion", event.currentTarget.checked, setMotion)} /></div>
+    <div className="appearance-option"><div><strong>透明效果</strong><span>导航和浮层使用磨砂玻璃，关闭后使用实色。</span></div><Switch checked={transparency} aria-label="透明效果" onChange={(event) => save("mmdbridge-transparency", event.currentTarget.checked, setTransparency)} /></div>
+    <div className="appearance-option"><div><strong>界面动效</strong><span>跟随系统的减少动态效果设置。</span></div><Switch checked={motion} aria-label="界面动效" onChange={(event) => save("mmdbridge-motion", event.currentTarget.checked, setMotion)} /></div>
   </section>;
 }

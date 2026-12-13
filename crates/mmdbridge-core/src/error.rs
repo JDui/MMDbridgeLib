@@ -26,6 +26,8 @@ pub enum CoreError {
     ModelPreview(String),
     #[error("thumbnail render error: {0}")]
     ThumbnailRender(String),
+    #[error("{message}")]
+    InvalidModelSource { code: &'static str, message: String },
     #[error("thumbnail queue error: {0}")]
     ThumbnailQueue(String),
     #[error("asset operation error: {0}")]
@@ -42,6 +44,8 @@ pub enum CoreError {
     InvalidAssetType(String),
     #[error("resource card error: {0}")]
     Card(String),
+    #[error("资产在缩略图生成期间发生变化，请重新生成")]
+    ThumbnailSnapshotChanged,
     #[error("invalid tag: {0}")]
     InvalidTag(String),
     #[error("invalid filter: {0}")]
@@ -55,6 +59,20 @@ pub enum CoreError {
 }
 
 impl CoreError {
+    pub(crate) fn from_pmx_parse_error(bytes: &[u8], error: String) -> Self {
+        match crate::model_io::pmx_source_problem(bytes) {
+            Some(problem) => Self::InvalidModelSource { code: problem.code, message: problem.message },
+            None => Self::ThumbnailRender(format!("PMX 解析失败：{error}")),
+        }
+    }
+    pub(crate) fn is_database_contention(&self) -> bool {
+        matches!(self, Self::Database(rusqlite::Error::SqliteFailure(error, _))
+            if matches!(error.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked))
+    }
+    pub(crate) fn is_thumbnail_snapshot_change(&self) -> bool {
+        matches!(self, Self::ThumbnailSnapshotChanged)
+    }
+
     /// Whether this request can be retried immediately with the same arguments.
     ///
     /// Known deterministic request/state errors, unsupported/existing-target file
@@ -82,6 +100,7 @@ impl CoreError {
                     | Self::InvalidAssetType(_)
                     | Self::InvalidTag(_)
                     | Self::InvalidFilter(_)
+                    | Self::InvalidModelSource { .. }
                     | Self::AgentLink(_)
                     | Self::LockPoisoned
             ),

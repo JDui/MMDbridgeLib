@@ -5,7 +5,7 @@ const accentPalette = ["#eff5ff", "#e0ebff", "#c3d8ff", "#9ec1ff", "#78abfa", "#
 
 export const libraryTokens = {
   font: {
-    ui: '"Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif',
+    ui: '"MiSans", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Yu Gothic UI", "Meiryo", "Noto Sans CJK SC", "Noto Sans SC", system-ui, sans-serif',
     mono: '"Cascadia Mono", "SFMono-Regular", Consolas, "Noto Sans Mono", "Microsoft YaHei UI", monospace',
     size: { xs: "12px", sm: "13px", md: "14px", lg: "16px", xl: "20px" },
   },

@@ -57,7 +57,8 @@ fn create_session(motion_path: PathBuf, model_path: PathBuf, paired_path: Option
     let paired_modified = paired_path.as_deref().map(modified).transpose()?.flatten();
     let vmd = vmd::parse_vmd_shared_context(&read_limited(&motion_path)?)
         .map_err(|error| CoreError::ModelPreview(format!("VMD 解析失败：{error}")))?;
-    let animation = vmd.import_result().clone();
+    let mut animation = vmd.import_result().clone();
+    crate::motion_compat::sanitize_vmd_animation(&mut animation);
     let own_camera = vmd.parsed_animation().camera_frames.clone();
     let paired_camera = if let Some(path) = paired_path.as_deref() {
         let paired = vmd::parse_vmd_shared_context(&read_limited(path)?)

@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Check, Copy, FileCheck, Link2, RefreshCw, ScanLine, Square, Tags, Unplug } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toUiError } from "./uiError";
+import { useAgentLinkMotion, useAgentLinkPrompt } from "./useAgentLinkPrompt";
 
 type AssetType = "model" | "motion" | "scene";
 export type AgentLinkScope = {
@@ -13,14 +14,16 @@ export type AgentLinkScope = {
 };
 type Root = { id: string; displayName: string; enabled: boolean; assetType: AssetType };
 export type AgentLinkEvent = { id: string; time: string; operation: string; phase: string; message: string; percent: number | null; details: Record<string, unknown> };
+type AgentLinkControl = { sessionId: string; requestId: string; status: "requested" | "acknowledged"; requestedAtMs: number; acknowledgedAtMs: number | null };
 export type AgentLinkSnapshot = {
   sessionId: string; status: "waiting" | "active" | "finished" | "cancelled" | "disconnected";
   agentName: string; percent: number | null; scope: AgentLinkScope; prompt: string;
   cliAvailable: boolean; skillAvailable: boolean; events: AgentLinkEvent[];
   revision: number; libraryRevision: number; error: string | null;
+  agentControl?: AgentLinkControl | null;
 };
 const statusLabels = { waiting: "等待连接", active: "正在接管", finished: "已完成", cancelled: "已取消", disconnected: "连接已断开" };
-const operationLabels: Record<string, string> = { "agent-identify": "Agent 连接", "agent-inspect": "资产检查", "agent-tags": "追加标签", "agent-sync-cards": "资源卡同步", "agent-log": "进度", "agent-finish": "完成", "agent-cancel": "取消接管", "agent-session": "新会话" };
+const operationLabels: Record<string, string> = { "agent-identify": "Agent 连接", "agent-inspect": "资产检查", "agent-tags": "追加标签", "agent-sync-cards": "资源卡同步", "agent-log": "进度", "agent-finish": "完成", "agent-cancel": "取消接管", "agent-stop": "终止 Agent", "agent-session": "新会话" };
 const summaryKeys: Record<string, string> = { assets: "资产", items: "读取", changed: "新增", blockedByUser: "移除覆盖", completed: "完成", failed: "失败" };
 const activityIcons = { "agent-inspect": ScanLine, "agent-tags": Tags, "agent-sync-cards": FileCheck };
 
@@ -50,8 +53,8 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
   active: boolean; initialScope: AgentLinkScope; roots: Root[]; onLibraryChanged: () => Promise<void>;
 }) {
   const [snapshot, setSnapshot] = useState<AgentLinkSnapshot | null>(null);
+  const [scopeOpen, setScopeOpen] = useState(true);
   const [scope, setScope] = useState(initialScope);
-  const [prompt, setPrompt] = useState("");
   const [dirty, setDirty] = useState(false);
   const [stalePrompt, setStalePrompt] = useState(false);
   const [error, setError] = useState("");
@@ -60,6 +63,10 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
   const [followLog, setFollowLog] = useState(true);
   const [copied, setCopied] = useState<"prompt" | "log" | null>(null);
   const [documentVisible, setDocumentVisible] = useState(() => !document.hidden);
+  const motion = useAgentLinkMotion();
+  const { text: prompt, revealing, generate, reveal, edit, fullText } = useAgentLinkPrompt(active && documentVisible, motion);
+  const [stopControl, setStopControl] = useState<AgentLinkControl | null>(null);
+  const [reloadedSession, setReloadedSession] = useState("");
   const [freshEvents, setFreshEvents] = useState<Set<string>>(() => new Set());
   const [settling, setSettling] = useState(false);
   const current = useRef<AgentLinkSnapshot | null>(null);
@@ -70,6 +77,7 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
   const logBody = useRef<HTMLDivElement | null>(null);
   const inFlight = useRef(false);
   const pollVersion = useRef(0);
+  const pollInFlight = useRef<Promise<void> | null>(null);
   const copyTimer = useRef<number | null>(null);
   const settleTimer = useRef<number | null>(null);
   const freshTimer = useRef<number | null>(null);
@@ -84,6 +92,7 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
       && next.status === previous.status && next.cliAvailable === previous.cliAvailable
       && next.skillAvailable === previous.skillAvailable && next.error === previous.error) return;
     current.current = next; setSnapshot(next); setScope(next.scope);
+    setStopControl((signal) => next.agentControl ?? (signal?.sessionId === next.sessionId ? signal : null));
     // Animate only newly received records, never restored history or offscreen work.
     const sameSession = previous?.sessionId === next.sessionId;
     const previousIds = new Set(previous?.events.map((event) => event.id));
@@ -98,17 +107,29 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
       if (settleTimer.current !== null) window.clearTimeout(settleTimer.current);
       settleTimer.current = null; setSettling(false);
     }
-    if (replacePrompt || !dirtyRef.current) { setPrompt(next.prompt); setDirty(false); dirtyRef.current = false; setStalePrompt(false); }
-    else if (previous && (previous.sessionId !== next.sessionId || JSON.stringify(previous.scope) !== JSON.stringify(next.scope))) setStalePrompt(true);
+    if (replacePrompt || !dirtyRef.current) {
+      if (replacePrompt || next.prompt !== fullText()) generate(next.prompt, replacePrompt || !previous || !sameSession);
+      setDirty(false); dirtyRef.current = false; setStalePrompt(false);
+    }
+    else if (previous && (previous.sessionId !== next.sessionId || JSON.stringify(previous.scope) !== JSON.stringify(next.scope))) { reveal(); setStalePrompt(true); }
     if (previous && (next.libraryRevision !== previous.libraryRevision || (next.status === "finished" && previous.status !== "finished"))) {
       void onChanged.current().catch((reason) => setError(toUiError(reason)));
     }
-  }, []);
+  }, [generate, reveal]);
 
   useEffect(() => {
     let disposed = false; let timer = 0;
     ++pollVersion.current;
+    if (!active || !documentVisible) return () => { disposed = true; };
     const poll = async () => {
+      if (pollInFlight.current) {
+        await pollInFlight.current;
+        if (!disposed) void poll();
+        return;
+      }
+      let release!: () => void;
+      const pending = new Promise<void>((resolve) => { release = resolve; });
+      pollInFlight.current = pending;
       const version = pollVersion.current;
       try {
         if (!inFlight.current) {
@@ -129,11 +150,15 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
           accept(next); setConnectionError("");
         }
       } catch (reason) { if (!disposed) setConnectionError(toUiError(reason)); }
-      finally { if (!disposed) timer = window.setTimeout(poll, active ? 800 : 2500); }
+      finally {
+        if (pollInFlight.current === pending) pollInFlight.current = null;
+        release();
+        if (!disposed) timer = window.setTimeout(poll, 800);
+      }
     };
     void poll();
     return () => { disposed = true; window.clearTimeout(timer); };
-  }, [active, accept]);
+  }, [active, documentVisible, accept]);
 
   useEffect(() => {
     if (active && followLog && logBody.current) logBody.current.scrollTop = logBody.current.scrollHeight;
@@ -159,8 +184,24 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
   }, []);
 
   async function action(command: string, args: Record<string, unknown> = {}, replacePrompt = false) {
+    if (inFlight.current) return;
     inFlight.current = true; ++pollVersion.current; setBusy(true); setError("");
     try { accept(await invoke<AgentLinkSnapshot>(command, args), replacePrompt); }
+    catch (reason) { setError(toUiError(reason)); }
+    finally { inFlight.current = false; setBusy(false); }
+  }
+  async function stopAgent() {
+    if (inFlight.current) return;
+    inFlight.current = true; ++pollVersion.current; setBusy(true); setError("");
+    try { setStopControl(await invoke<AgentLinkControl>("agentlink_stop_agent")); }
+    catch (reason) { setError(`终止请求状态未知，请等待会话刷新后再检查：${toUiError(reason)}`); }
+    finally { inFlight.current = false; setBusy(false); }
+  }
+  async function reloadResults() {
+    if (inFlight.current) return;
+    const session = current.current?.sessionId;
+    inFlight.current = true; setBusy(true); setError("");
+    try { await onChanged.current(); if (session) setReloadedSession(session); }
     catch (reason) { setError(toUiError(reason)); }
     finally { inFlight.current = false; setBusy(false); }
   }
@@ -170,16 +211,19 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
   }
   async function copy(which: "prompt" | "log") {
     try {
-      const value = which === "prompt" ? prompt : (snapshot?.events ?? []).map((event) => `${event.time} [${operationLabels[event.operation] ?? event.operation}] ${event.message}`).join("\n");
+      if (which === "prompt") reveal();
+      const value = which === "prompt" ? fullText() : (snapshot?.events ?? []).map((event) => `${event.time} [${operationLabels[event.operation] ?? event.operation}] ${event.message}`).join("\n");
       await copyText(value); setCopied(which);
       if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
       copyTimer.current = window.setTimeout(() => setCopied(null), 1800);
     } catch (reason) { setError(toUiError(reason)); }
   }
-  const connected = snapshot?.status === "active";
+  const control = snapshot?.agentControl ?? stopControl;
+  const connected = snapshot?.status === "active" && !control;
   const events = snapshot?.events ?? [];
-  const progress = snapshot?.percent ?? null;
-  const visualStatus = connectionError || snapshot?.error ? "disconnected" : snapshot?.status ?? "waiting";
+  const progress = control ? null : snapshot?.percent ?? null;
+  const visualStatus = connectionError || snapshot?.error ? "disconnected" : control ? "cancelled" : snapshot?.status ?? "waiting";
+  const completion = visualStatus === "finished" ? [...events].reverse().find((event) => event.operation === "agent-finish" && event.phase === "finished") : null;
   const recentOperation = [...events].reverse().find((event) => event.operation in activityIcons || event.operation === "agent-identify" || event.operation === "agent-session")?.operation ?? "agent-identify";
   const typeOptions: { value: AssetType; label: string }[] = [
     { value: "model", label: "模型" }, { value: "motion", label: "动作" }, { value: "scene", label: "场景" },
@@ -206,17 +250,20 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
       && scopeRoots.every((root) => selected.has(root.id));
     void changeScope({ ...scope, rootIds: allAvailableSelected ? null : rootIds });
   }
-  return <section className={`agentlink-page ${settling ? "is-settling" : ""}`} data-status={visualStatus} data-animate={active && documentVisible && !connectionError && !snapshot?.error} hidden={!active} aria-label="AgentLink">
-    <div className="agentlink-heading"><div><h1>AgentLink</h1><p>在外部 Agent 中使用 Prompt，进度与操作记录会显示在 Log。</p></div>
+  return <section className={`agentlink-page ${settling ? "is-settling" : ""}`} data-status={visualStatus} data-animate={active && documentVisible && motion && !connectionError && !snapshot?.error} hidden={!active} aria-label="AgentLink">
+    <div className="agentlink-heading"><div className="studio-session"><h1>AgentLink</h1>
+        <Button variant="light" aria-expanded={scopeOpen} onClick={()=>setScopeOpen(!scopeOpen)}>{scopeOpen ? "收起范围" : "查看范围"} · {scope.assetTypes.length} 类 / {selectedAvailableRootCount} 个目录</Button></div>
       <div className="agentlink-session-controls">
         <Badge variant="light" color={visualStatus === "active" ? "blue" : visualStatus === "finished" ? "green" : "gray"} className={`agentlink-status ${visualStatus === "active" ? "is-active" : ""}`}><span className="agentlink-status-dot" />{snapshot ? statusLabels[visualStatus] : "正在连接"}{snapshot?.agentName ? ` · ${snapshot.agentName}` : ""}</Badge>
-        {connected ? <Button variant="light" color="red" disabled={busy} leftSection={<Square size={13} />} onClick={() => void action("agentlink_cancel")}>取消接管</Button>
-          : <Button variant="subtle" disabled={busy || !snapshot || snapshot.status === "disconnected"} leftSection={<Link2 size={15} />} onClick={() => void action("agentlink_new_session")}>新会话</Button>}
+        {connected ? <><Button variant="light" color="red" disabled={busy} leftSection={<Square size={13} />} onClick={() => void stopAgent()}>终止 Agent</Button><Button variant="subtle" color="gray" disabled={busy} onClick={() => void action("agentlink_cancel")}>取消接管</Button></>
+          : <Button variant="subtle" disabled={busy || !snapshot || snapshot.status === "disconnected" || !!connectionError} leftSection={<RefreshCw size={15} />} onClick={() => void action("agentlink_new_session")}>{visualStatus === "waiting" ? "新会话" : "重新开始"}</Button>}
       </div>
     </div>
     {(error || connectionError || snapshot?.error) && <Alert role="alert" color="red" title="AgentLink">{error || connectionError || snapshot?.error}</Alert>}
     {snapshot && (!snapshot.cliAvailable || !snapshot.skillAvailable) && <Alert role="alert" color="yellow">便携目录缺少 CLI 或标签 Skill，请使用完整便携包。</Alert>}
-    <div className="agentlink-scope">
+    {control && <Alert role="status" color={control.status === "acknowledged" ? "gray" : "yellow"} title={control.status === "acknowledged" ? "Agent 已确认终止" : "终止命令已发送，等待 Agent 确认"}>本会话已停止接受新操作，已提交结果保留。{control.status === "requested" ? "Agent 需要通过检查点确认并结束当前任务。" : "确认仅表示当前任务响应了终止请求。"}</Alert>}
+    {visualStatus === "finished" && <div className="agentlink-completion" role="status"><div><strong>本次任务已完成</strong><p>{completion?.message ?? "Agent 已报告完成，可重载资产结果。"}</p></div><Button variant="light" color="green" disabled={busy} leftSection={<RefreshCw size={14} />} onClick={() => void reloadResults()}>{reloadedSession === snapshot?.sessionId ? "结果已重载" : "重载结果"}</Button></div>}
+    {scopeOpen && <div className="agentlink-scope">
       <div className="agentlink-scope-group">
         <span className="agentlink-scope-label">项目类型</span>
         <div className="agentlink-scope-checkboxes" role="group" aria-label="AgentLink 项目类型">
@@ -240,14 +287,14 @@ export function AgentLinkPage({ active, initialScope, roots, onLibraryChanged }:
         <Checkbox size="xs" label="扫描期间持续识别新发现的资产" checked={scope.recognizeDuringScan} disabled={busy || connected || !snapshot} onChange={(event) => void changeScope({ ...scope, recognizeDuringScan: event.currentTarget.checked })} />
       </div>
       {connected && <span className="agentlink-scope-note">接管期间范围已固定</span>}
-    </div>
+    </div>}
     <div className="agentlink-panels">
       <div className="agentlink-panel prompt-panel">
         <PanelEffects />
-        <div className="agentlink-panel-header"><h2>Prompt</h2><div><Button size="compact-xs" variant="subtle" leftSection={<RefreshCw size={14} />} disabled={busy || !snapshot} onClick={() => void action("agentlink_open", {}, true)}>{dirty || stalePrompt ? "生成新版本" : "重新生成"}</Button><Button size="compact-xs" variant="light" leftSection={copied === "prompt" ? <Check size={14} /> : <Copy size={14} />} disabled={!prompt || stalePrompt} onClick={() => void copy("prompt")}>{copied === "prompt" ? "已复制" : "复制"}</Button></div></div>
+        <div className="agentlink-panel-header"><h2>Prompt</h2><div><Button size="compact-xs" variant="subtle" leftSection={<RefreshCw size={14} />} disabled={busy || !snapshot} onClick={() => void action("agentlink_open", {}, true)}>{dirty || stalePrompt ? "生成新版本" : "重新生成"}</Button><Button size="compact-xs" variant="light" leftSection={copied === "prompt" ? <Check size={14} /> : <Copy size={14} />} disabled={!fullText() || stalePrompt} onClick={() => void copy("prompt")}>{copied === "prompt" ? "已复制" : "复制"}</Button></div></div>
         {stalePrompt && <div className="agentlink-prompt-warning" role="status">范围或会话已变化，请重新生成 Prompt。</div>}
-        <textarea className="agentlink-prompt" aria-label="AgentLink Prompt" spellCheck={false} value={prompt} placeholder="正在生成当前资产范围的 Prompt…" onChange={(event) => {setPrompt(event.target.value);setDirty(true);dirtyRef.current=true;}} />
-        <div className="agentlink-panel-footer"><span>{dirty ? "已编辑" : "当前资产范围"}</span><span>{prompt.length.toLocaleString()} 字符</span></div>
+        <textarea className="agentlink-prompt" aria-label="AgentLink Prompt" spellCheck={false} value={prompt} placeholder={revealing ? "正在显示已生成的 Prompt…" : "正在读取当前资产范围的 Prompt…"} onFocus={reveal} onCopy={(event) => { if (revealing) { event.preventDefault(); event.clipboardData.setData("text/plain", fullText()); reveal(); } }} onChange={(event) => {edit(event.target.value);setDirty(true);dirtyRef.current=true;}} />
+        <div className="agentlink-panel-footer"><span>{dirty ? "已编辑" : revealing ? "正在分段显示 · 复制或编辑将立即显全" : "当前资产范围"}</span><span>{fullText().length.toLocaleString()} 字符</span></div>
       </div>
       <div className="agentlink-panel log-panel">
         <PanelEffects />

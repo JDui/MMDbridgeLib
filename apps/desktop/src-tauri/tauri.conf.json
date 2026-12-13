@@ -13,6 +13,8 @@
     "windows": [
       {
         "title": "MMDbridgeLib",
+        "visible": false,
+        "focus": false,
         "width": 1480,
         "height": 940,
         "minWidth": 1040,

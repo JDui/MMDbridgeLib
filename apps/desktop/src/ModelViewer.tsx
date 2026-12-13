@@ -5,7 +5,7 @@ import * as THREE from "./vendor/three.module.js";
 import { OrbitControls } from "./vendor/OrbitControls.js";
 import { toUiError } from "./uiError";
 import { sphereCameraDistance } from "./previewCamera";
-import { loadViewerTextures, setMaterialAlpha, setMaterialCentre, sortTransparentMaterials } from "./viewerRendering";
+import { useViewerClock, loadViewerTextures, setMaterialAlpha, setMaterialCentre, sortTransparentMaterials } from "./viewerRendering";
 import { readPreference, writePreference } from "./preferences";
 import { MATCAP_PRESETS, SCENE_PRESETS, MATCAP_PREFERENCE, SCENE_PREFERENCE, readViewerPreset,
   createMatcapAppearance, applyScenePreset, type MatcapAppearance, type MatcapPreset, type ScenePreset, type SceneLighting } from "./viewerPresets";
@@ -230,6 +230,8 @@ function safeFileName(value: string): string {
 }
 
 export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; onClose: () => void }) {
+  const clock = useViewerClock();
+  const [toolsOpen, setToolsOpen] = useState(false);
   const host = useRef<HTMLDivElement>(null);
   const handles = useRef<SceneHandles | null>(null);
   const objects = useRef<ModelObjects | null>(null);
@@ -304,6 +306,7 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
         camera.aspect = element.clientWidth / element.clientHeight;
         camera.updateProjectionMatrix();
         renderer.setSize(element.clientWidth, element.clientHeight);
+        clock.request();
       };
       resizeObserver = new ResizeObserver(resize);
       resizeObserver.observe(element);
@@ -314,7 +317,7 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
       let dragPointer: number | null = null;
       let lastX = 0, lastY = 0;
       let yaw = 0, pitch = -5 * Math.PI / 180;
-      const orient = () => camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, "YXZ"));
+      const orient = () => { camera.quaternion.setFromEuler(new THREE.Euler(pitch, yaw, 0, "YXZ")); clock.request(); };
       if (isScene) {
         controls.enabled = false;
         renderer.domElement.tabIndex = 0;
@@ -325,7 +328,7 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
         const keyDown = (event: KeyboardEvent) => {
           if (event.target instanceof HTMLElement && (event.target.matches("input,select,textarea,button") || event.target.isContentEditable)) return;
           if (!["KeyW", "KeyA", "KeyS", "KeyD", "KeyQ", "KeyE", "ShiftLeft", "ShiftRight", "ControlLeft", "ControlRight"].includes(event.code)) return;
-          event.preventDefault(); syncModifiers(event); pressed.add(event.code);
+          event.preventDefault(); syncModifiers(event); pressed.add(event.code); clock.request();
         };
         const keyUp = (event: KeyboardEvent) => { pressed.delete(event.code); syncModifiers(event); };
         let disposed = false;
@@ -381,7 +384,7 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
           event.preventDefault();
           const pixels = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? element.clientHeight : 1);
           camera.fov = Math.max(20, Math.min(110, camera.fov * Math.exp(Math.max(-500, Math.min(500, pixels)) * 0.0015)));
-          camera.updateProjectionMatrix();
+          camera.updateProjectionMatrix(); clock.request();
         };
         window.addEventListener("keydown", keyDown); window.addEventListener("keyup", keyUp); window.addEventListener("blur", clear);
         document.addEventListener("pointerlockchange", lockChange); document.addEventListener("pointerlockerror", lockError);
@@ -446,7 +449,8 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
       handles.current = sceneHandles;
       let previousTime = performance.now();
       const movement = new THREE.Vector3();
-      renderer.setAnimationLoop(() => {
+      controls.addEventListener("change", clock.request);
+      clock.attach(() => {
         const now = performance.now();
         const delta = Math.min((now - previousTime) / 1000, 0.05); previousTime = now;
         if (isScene) {
@@ -454,7 +458,7 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
           movement.applyQuaternion(camera.quaternion);
           movement.y += Number(pressed.has("KeyE")) - Number(pressed.has("KeyQ"));
           const speedMultiplier = pressed.has("Control") ? 0.25 : pressed.has("Shift") ? 4 : 1;
-          if (movement.lengthSq()) camera.position.addScaledVector(movement.normalize(), flySpeed * speedMultiplier * delta);
+          if (movement.lengthSq()) { camera.position.addScaledVector(movement.normalize(), flySpeed * speedMultiplier * delta); clock.request(); }
         } else controls.update();
         renderer.render(scene, camera);
       });
@@ -468,7 +472,8 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
       disposeFlyControls();
       resizeObserver?.disconnect();
       if (renderer) {
-        renderer.setAnimationLoop(null);
+        clock.stop();
+        controls?.removeEventListener("change", clock.request);
         renderer.dispose();
         renderer.domElement.remove();
       }
@@ -725,7 +730,7 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
         // Source positions use MMD coordinates. No centring, normalisation or foot offset.
         mesh.position.set(0, 0, 0);
         mesh.frustumCulled = false;
-        view.scene.add(mesh);
+        view.scene.add(mesh); clock.request();
         const name = path.split(/[\\/]/).pop() ?? path;
         const baseStatus = `${name} · 原点 (0, 0, 0)`;
         setReferenceStatus(baseStatus);
@@ -743,7 +748,7 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
               if (!active) { texture.dispose(); return; }
               texture.colorSpace = THREE.SRGBColorSpace; texture.flipY = false;
               texture.wrapS = THREE.RepeatWrapping; texture.wrapT = THREE.RepeatWrapping;
-              textures.push(texture);
+              textures.push(texture); clock.request();
               groups.forEach((group, index) => {
                 if (group.texturePath !== texturePath) return;
                 materials[index].map = texture;
@@ -932,7 +937,7 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
 
   function resetCamera() {
     const current = objects.current;
-    if (current) handles.current?.frame(current.mesh.geometry);
+    if (current) { handles.current?.frame(current.mesh.geometry); clock.request(); }
   }
 
   const totalWarnings = model?.stats.warnings.length ?? 0;
@@ -945,12 +950,14 @@ export default function ModelViewer({ asset, onClose }: { asset: ViewerAsset; on
   };
 
   return <Modal.Root opened onClose={onClose} withinPortal={false} centered xOffset={20} yOffset={20} size={1120} zIndex={250} padding={0} transitionProps={{ duration: 150 }}><Modal.Overlay backgroundOpacity={0.72} blur={6} /><Modal.Content className="viewer-modal-content" aria-label={`${asset.name} 3D 查看器`}><Modal.Body p={0} className={`model-viewer-window ${asset.assetType === "scene" ? "scene-viewer" : ""}`}><header className="model-viewer-header">
-        <div><span className="model-viewer-eyebrow">{asset.assetType === "scene" ? "场景预览" : "模型与权重预览"}</span><h2 title={asset.name}>{asset.name}</h2><small title={asset.primarySource}>{asset.primarySource}</small></div>
-        <div className="model-viewer-header-actions"><label className="viewer-preset-select">{isScene ? "渲染预设" : "Matcap"}<NativeSelect aria-label={isScene ? "场景渲染预设" : "角色 Matcap 预设"} value={isScene ? scenePreset : matcap} disabled={loading || !!error || (!isScene && mode !== "texture" && mode !== "materials")} onChange={(event) => {
+        <div><span className="model-viewer-eyebrow">{asset.assetType === "scene" ? "场景预览" : "模型与权重预览"}</span><h2 title={asset.primarySource}>{asset.name}</h2></div>
+        <div className="model-viewer-header-actions">
+          {!isScene && <Button variant="light" aria-expanded={toolsOpen} onClick={() => setToolsOpen((open) => !open)}>{toolsOpen ? "收起工具" : "权重与显示"}</Button>}
+          <label className="viewer-preset-select">{isScene ? "渲染预设" : "Matcap"}<NativeSelect aria-label={isScene ? "场景渲染预设" : "角色 Matcap 预设"} value={isScene ? scenePreset : matcap} disabled={loading || !!error || (!isScene && mode !== "texture" && mode !== "materials")} onChange={(event) => {
           if (isScene) { const value = event.target.value as ScenePreset; setScenePreset(value); writePreference(SCENE_PREFERENCE, value); }
           else { const value = event.target.value as MatcapPreset; setMatcap(value); writePreference(MATCAP_PREFERENCE, value); }
         }}>{(isScene ? SCENE_PRESETS : MATCAP_PRESETS).map((preset) => <option key={preset.value} value={preset.value}>{preset.label}</option>)}</NativeSelect></label><Button loading={exporting} disabled={!model || exporting} title="导出当前视角 PNG" onClick={exportPng}>导出截图</Button><ActionIcon variant="subtle" size="sm" className="model-viewer-close" aria-label="关闭 3D 预览" onClick={onClose}>×</ActionIcon></div>
-      </header><div className="model-viewer-content">
+      </header><div className={toolsOpen ? "model-viewer-content" : "model-viewer-content tools-hidden"}>
         <aside className="model-viewer-sidebar">
           <div className="model-viewer-sidebar-scroll">
             <section className="mv-section">

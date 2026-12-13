@@ -16,12 +16,13 @@ pub(crate) struct PmxRuntimeCorrections {
 pub(crate) fn import_pmx_runtime_compatible(
     bytes: &[u8],
 ) -> Result<(PmxRuntimeImport, PmxRuntimeCorrections), ImportError> {
-    crate::model_io::validate_pmx(bytes).map_err(|_| ImportError::SectionOverflow)?;
+    let prepared = crate::model_io::prepare_pmx_bytes(bytes).map_err(|_| ImportError::SectionOverflow)?;
+    let bytes = prepared.as_ref();
     let original_error = match mmd_anim_format::import_pmx_runtime(bytes) {
         Ok(imported) => return Ok((imported, PmxRuntimeCorrections::default())),
         Err(error) => error,
     };
-    if !matches!(original_error, ImportError::SectionOverflow) && !matches!(&original_error,
+    if !matches!(original_error, ImportError::SectionOverflow | ImportError::UnexpectedEof(_)) && !matches!(&original_error,
         ImportError::ModelBuildFailed(ModelBuildError::InvalidRuntimeDescriptor { path, reason })
         if path.starts_with("morphs.bone_offsets[") && path.ends_with(".rotation_offset")
             && reason.contains("quaternion")) && !matches!(&original_error,
@@ -33,6 +34,7 @@ pub(crate) fn import_pmx_runtime_compatible(
         return Err(original_error);
     }
     let mut model = parse_pmx_model(bytes).map_err(|_| ImportError::SectionOverflow)?;
+    let legacy_tail = model.diagnostics.iter().any(|item| item.code == "PMX_LEGACY_JOINT_TAIL");
     let mut corrected = PmxRuntimeCorrections::default();
     for (index, bone) in model.skeleton.bones.iter_mut().enumerate() {
         if bone.parent_index == index as i32 {
@@ -55,7 +57,7 @@ pub(crate) fn import_pmx_runtime_compatible(
         }
     }
     if corrected.zero_rotations == 0 && corrected.negative_group_references == 0
-        && corrected.self_group_references == 0 && corrected.self_bone_parents == 0 {
+        && corrected.self_group_references == 0 && corrected.self_bone_parents == 0 && !legacy_tail {
         return Err(original_error);
     }
     mmd_anim_format::import_pmx_runtime(&export_pmx_model(&model))

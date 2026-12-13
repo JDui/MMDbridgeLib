@@ -103,6 +103,10 @@ enum AgentLinkCommand {
     },
     SyncCards { #[arg(long="asset-id", required=true, num_args=1..=100)] asset_ids: Vec<String> },
     Finish { #[arg(long)] summary: String },
+    /// Check the independent cooperative termination channel before each batch.
+    Control,
+    /// Confirm that this Agent stopped its current task after a terminate request.
+    AckStop,
     Cancel,
 }
 
@@ -121,6 +125,8 @@ fn run_agent_link(session: String,command: AgentLinkCommand) -> Result<CommandOu
         AgentLinkCommand::Tags {name,asset_ids,confidence}=>("agent-tags",json!({"name":name,"assetIds":asset_ids,"confidence":confidence})),
         AgentLinkCommand::SyncCards {asset_ids}=>("agent-sync-cards",json!({"assetIds":asset_ids})),
         AgentLinkCommand::Finish {summary}=>("agent-finish",json!({"summary":summary})),
+        AgentLinkCommand::Control=>("agent-control",json!({})),
+        AgentLinkCommand::AckStop=>("agent-ack-stop",json!({})),
         AgentLinkCommand::Cancel=>("agent-cancel",json!({})),
     };
     let value=mmdbridge_core::agent_link_request(&Library::portable_database_path()?,&session,name,payload,Duration::from_secs(60))?;
@@ -791,9 +797,11 @@ fn error_code(error: &CoreError) -> &'static str {
         CoreError::StorageLimit(_) => "StorageLimit",
         CoreError::ModelPreview(_) => "ModelPreviewError",
         CoreError::ThumbnailRender(_) => "ThumbnailRenderError",
+        CoreError::InvalidModelSource { code, .. } => code,
         CoreError::ThumbnailQueue(_) => "ThumbnailQueueError",
         CoreError::AssetOperation(_) => "AssetOperationError",
         CoreError::ThumbnailCancelled => "ThumbnailCancelled",
+        CoreError::ThumbnailSnapshotChanged => "ThumbnailSnapshotChanged",
         CoreError::JobNotFound(_) => "JobNotFound",
         CoreError::AssetNotFound(_) => "AssetNotFound",
         CoreError::InvalidAssetType(_) => "InvalidAssetType",

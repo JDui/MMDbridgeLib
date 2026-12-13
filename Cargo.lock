@@ -875,6 +875,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "chrono",
+ "encoding_rs",
  "glam",
  "image",
  "mmd-anim-format",

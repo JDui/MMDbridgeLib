@@ -14,7 +14,7 @@
     radial-gradient(640px 240px at 18% -8%, rgba(50, 100, 92, .14), transparent 60%),
     var(--panel);
   box-shadow: var(--sh-pop);
-  animation: pop-in .5s var(--e-spring) both;
+  animation: pop-in .18s var(--e-spring) both;
 }
 
 .model-viewer-header {
@@ -81,7 +81,9 @@
   grid-template-columns: 294px minmax(0, 1fr);
 }
 
+.model-viewer-content.tools-hidden,
 .scene-viewer .model-viewer-content { grid-template-columns: minmax(0, 1fr); }
+.model-viewer-content.tools-hidden .model-viewer-sidebar,
 .scene-viewer .model-viewer-sidebar { display: none; }
 
 .model-viewer-sidebar {

@@ -48,7 +48,7 @@ impl Library {
     pub(crate) fn backing_database_path(&self) -> Option<PathBuf> {
         self.database_path.as_deref().map(|path| path.to_path_buf())
     }
-    const SCHEMA_VERSION: i64 = 18;
+    const SCHEMA_VERSION: i64 = 19;
 
     fn check_schema_version(connection: &Connection) -> CoreResult<i64> {
         let version = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
@@ -94,8 +94,8 @@ impl Library {
         Self::check_schema_version(&connection)?;
         let database_path = connection.path().filter(|path| !path.is_empty())
             .map(|_| std::fs::canonicalize(path.as_ref()).map(Arc::new)).transpose()?;
-        connection.busy_timeout(Duration::from_secs(5))?;
-        progress(LibraryOpenProgress::stage(2, "准备数据库读写", "启用外键、WAL 日志；若其他程序占用写入锁，最多等待 5 秒"));
+        connection.busy_timeout(Duration::from_secs(15))?;
+        progress(LibraryOpenProgress::stage(2, "准备数据库读写", "启用外键、WAL 日志；若其他程序占用写入锁，最多等待 15 秒"));
         connection.pragma_update(None, "foreign_keys", "ON")?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         progress(LibraryOpenProgress::stage(3, "检查数据库容量", "读取页数并配置数据库与日志大小限制"));
@@ -707,6 +707,17 @@ impl Library {
                  COMMIT;",
             )?;
         }
+        if schema_version < 19 {
+            connection.execute_batch(
+                "BEGIN;
+                 CREATE INDEX IF NOT EXISTS idx_assets_browse_name
+                   ON assets(name COLLATE NOCASE,id) WHERE retired_format=0 AND visibility='normal';
+                 CREATE INDEX IF NOT EXISTS idx_jobs_thumbnail_latest
+                   ON jobs(asset_id,updated_at DESC,created_at DESC,id DESC) WHERE kind='thumbnail';
+                 PRAGMA user_version = 19;
+                 COMMIT;",
+            )?;
+        }
         Ok(())
     }
 
@@ -723,33 +734,24 @@ impl Library {
         let mut outdated = Vec::new();
         progress(LibraryOpenProgress { step: 6, phase: "检查缩略图版本".to_owned(), detail: "只读取缓存版本，不重新渲染".to_owned(), completed: Some(0), total: Some(total) });
         {
-            // Both covering indexes exclude large manifests and asset metadata.
+            // Filter in the covering indexes. Only stale IDs cross the SQLite boundary.
             let mut statement = connection.prepare(
-                "SELECT c.asset_id,c.status,c.renderer_revision,a.asset_type,a.retired_format,a.visibility
+                "SELECT c.asset_id, a.asset_type
                  FROM cards c INDEXED BY idx_cards_revision_check
-                 JOIN assets a INDEXED BY idx_assets_revision_check ON a.id=c.asset_id")?;
-            let mut rows = statement.query([])?;
-            let mut checked = 0;
+                 JOIN assets a INDEXED BY idx_assets_revision_check ON a.id=c.asset_id
+                 WHERE c.status='CardValid' AND a.retired_format=0 AND a.visibility='normal'
+                   AND c.renderer_revision IS NOT CASE a.asset_type
+                     WHEN 'model' THEN ?1 WHEN 'motion' THEN ?2 WHEN 'scene' THEN ?3 END")?;
+            let mut rows = statement.query(params![revisions[0].1, revisions[1].1, revisions[2].1])?;
             while let Some(row) = rows.next()? {
-                let status: String = row.get(1)?;
-                let revision: Option<String> = row.get(2)?;
-                let kind: String = row.get(3)?;
-                let retired: bool = row.get(4)?;
-                let visibility: String = row.get(5)?;
-                if status == "CardValid" && !retired && visibility == "normal" {
-                    if let Some((_, expected)) = revisions.iter().find(|(asset_type, _)| asset_type.as_str() == kind) {
-                        if revision.as_deref() != Some(expected.as_str()) {
-                            outdated.push((row.get::<_, String>(0)?, expected.clone()));
-                        }
-                    }
-                }
-                checked += 1;
-                if checked == 1 || checked % 100 == 0 || checked == total {
-                    progress(LibraryOpenProgress { step: 6, phase: "检查缩略图版本".to_owned(),
-                        detail: format!("已发现 {} 张旧版缩略图；不会自动重生成", outdated.len()), completed: Some(checked), total: Some(total) });
+                let kind: String = row.get(1)?;
+                if let Some((_, expected)) = revisions.iter().find(|(ty, _)| ty.as_str() == kind) {
+                    outdated.push((row.get::<_, String>(0)?, expected.clone()));
                 }
             }
         }
+        progress(LibraryOpenProgress { step: 6, phase: "检查缩略图版本".to_owned(),
+            detail: format!("发现 {} 张旧版缩略图", outdated.len()), completed: Some(total), total: Some(total) });
         let mut changed = 0;
         let total = outdated.len();
         progress(LibraryOpenProgress { step: 6, phase: "标记旧版缩略图".to_owned(), detail: "只更新数据库状态，保留源素材与预览文件".to_owned(), completed: Some(0), total: Some(total) });
@@ -776,6 +778,21 @@ impl Library {
         favorite_only: bool, cursor: Option<&AssetCursor>, limit: usize, motion_format: Option<&str>,
         directory_path: Option<&str>, recursive_scope: bool, filter_id: Option<&str>, expression: Option<FilterExpr>,
     ) -> CoreResult<AssetPage> {
+        self.browse_assets(asset_type, query, root_id, favorite_only, cursor, limit, motion_format,
+            directory_path, recursive_scope, filter_id, expression, "name")
+    }
+
+    pub fn browse_assets(
+        &self, asset_type: Option<AssetType>, query: Option<&str>, root_id: Option<&str>,
+        favorite_only: bool, cursor: Option<&AssetCursor>, limit: usize, motion_format: Option<&str>,
+        directory_path: Option<&str>, recursive_scope: bool, filter_id: Option<&str>, expression: Option<FilterExpr>, sort: &str,
+    ) -> CoreResult<AssetPage> {
+        let expression = self.combined_filter_expression(filter_id, expression)?;
+        scanner::list_asset_page_filtered(self, asset_type, query, root_id, favorite_only, cursor,
+            limit, motion_format, directory_path, recursive_scope, expression.as_ref(), sort)
+    }
+
+    fn combined_filter_expression(&self, filter_id: Option<&str>, expression: Option<FilterExpr>) -> CoreResult<Option<FilterExpr>> {
         let mut children = Vec::new();
         if let Some(id) = filter_id {
             let json: Option<String> = self.connection()?.query_row(
@@ -784,9 +801,17 @@ impl Library {
             children.push(serde_json::from_str(&json.ok_or_else(|| CoreError::InvalidFilter(format!("saved filter was not found: {id}")))?)?);
         }
         if let Some(expression) = expression { children.push(expression); }
-        let expression = (!children.is_empty()).then_some(FilterExpr::And { children });
-        scanner::list_asset_page_filtered(self, asset_type, query, root_id, favorite_only, cursor,
-            limit, motion_format, directory_path, recursive_scope, expression.as_ref())
+        Ok((!children.is_empty()).then_some(FilterExpr::And { children }))
+    }
+
+    pub fn matching_asset_ids(
+        &self, asset_ids: &[String], asset_type: Option<AssetType>, query: Option<&str>, root_id: Option<&str>,
+        favorite_only: bool, motion_format: Option<&str>, directory_path: Option<&str>, recursive_scope: bool,
+        filter_id: Option<&str>, expression: Option<FilterExpr>,
+    ) -> CoreResult<Vec<String>> {
+        let expression = self.combined_filter_expression(filter_id, expression)?;
+        scanner::matching_asset_ids(self, asset_ids, asset_type, query, root_id, favorite_only,
+            motion_format, directory_path, recursive_scope, expression.as_ref())
     }
 
     pub fn list_tag_names(&self) -> CoreResult<Vec<String>> {
@@ -902,7 +927,8 @@ impl Library {
              WHERE root_id=?1 AND asset_count>0 ORDER BY directory COLLATE NOCASE"
         )?;
         let rows = statement.query_map([root_id], |row| {
-            Ok(serde_json::json!({"path":row.get::<_,String>(0)?, "count":row.get::<_,i64>(1)?}))
+            let path: String = row.get(0)?;
+            Ok(serde_json::json!({"displayPath":crate::display_labels::path_labels(&path), "path":path, "count":row.get::<_,i64>(1)?}))
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
@@ -2069,6 +2095,14 @@ impl Library {
         crate::jobs::retry_job(self, job_id)
     }
 
+    pub fn failed_thumbnail_job_ids(&self) -> CoreResult<Vec<String>> {
+        crate::jobs::failed_thumbnail_job_ids(self)
+    }
+
+    pub fn retry_failed_jobs(&self, job_ids: &[String]) -> CoreResult<serde_json::Value> {
+        crate::jobs::retry_failed_jobs(self, job_ids)
+    }
+
     pub fn wait_for_job(&self, job_id: &str, timeout: Duration) -> CoreResult<serde_json::Value> {
         crate::jobs::wait_for_job(self, job_id, timeout)
     }
@@ -2262,7 +2296,12 @@ impl Library {
         Ok(records)
     }
 
-    pub(crate) fn add_asset_tag_in_transaction(
+    pub(crate) fn add_asset_tag_in_transaction(transaction: &Transaction<'_>, asset_id: &str, name: &str, source: &str, confidence: Option<f64>) -> CoreResult<TagMutation> {
+        Self::ensure_active_asset_in_transaction(transaction, asset_id)?;
+        Self::add_asset_tag_in_transaction_indexed(transaction, asset_id, name, source, confidence)
+    }
+
+    pub(crate) fn add_asset_tag_in_transaction_indexed(
         transaction: &Transaction<'_>,
         asset_id: &str,
         name: &str,
@@ -2270,7 +2309,6 @@ impl Library {
         confidence: Option<f64>,
     ) -> CoreResult<TagMutation> {
         let normalized_name = name.to_lowercase();
-        Self::ensure_active_asset_in_transaction(transaction, asset_id)?;
         let blocked = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM asset_tag_overrides WHERE asset_id=?1 AND normalized_name=?2)",
             params![asset_id, normalized_name],
@@ -2385,13 +2423,17 @@ impl Library {
         Ok(mutations)
     }
 
-    fn remove_asset_tag_in_transaction(
+    fn remove_asset_tag_in_transaction(transaction: &Transaction<'_>, asset_id: &str, name: &str) -> CoreResult<TagMutation> {
+        Self::ensure_active_asset_in_transaction(transaction, asset_id)?;
+        Self::remove_asset_tag_in_transaction_indexed(transaction, asset_id, name)
+    }
+
+    fn remove_asset_tag_in_transaction_indexed(
         transaction: &Transaction<'_>,
         asset_id: &str,
         name: &str,
     ) -> CoreResult<TagMutation> {
         let normalized_name = name.to_lowercase();
-        Self::ensure_active_asset_in_transaction(transaction, asset_id)?;
         let tag_id = transaction
             .query_row(
                 "SELECT id FROM tags WHERE name=?1 COLLATE NOCASE LIMIT 1",
@@ -2428,6 +2470,27 @@ impl Library {
         })
     }
 
+    // Scanner-only recovery includes camera tracks, which are indexed but hidden
+    // from interactive tag/favorite APIs. Restore all preferences atomically.
+    pub(crate) fn restore_card_preferences(&self, asset_id: &str, tags: &[String], suppressed: &[String], favorite: bool) -> CoreResult<()> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction()?;
+        let active: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1 AND retired_format=0)",
+            [asset_id], |row| row.get(0),
+        )?;
+        if !active { return Err(CoreError::AssetNotFound(asset_id.to_owned())); }
+        for tag in tags {
+            Self::add_asset_tag_in_transaction_indexed(&transaction, asset_id, &validate_tag(tag)?, "user", None)?;
+        }
+        for tag in suppressed {
+            Self::remove_asset_tag_in_transaction_indexed(&transaction, asset_id, &validate_tag(tag)?)?;
+        }
+        if favorite { Self::set_favorite_in_transaction_indexed(&transaction, asset_id, true)?; }
+        transaction.commit()?;
+        Ok(())
+    }
+
     pub fn set_favorite(&self, asset_id: &str, favorite: bool) -> CoreResult<bool> {
         let mut connection = self
             .connection
@@ -2458,12 +2521,16 @@ impl Library {
         Ok(changed)
     }
 
-    fn set_favorite_in_transaction(
+    fn set_favorite_in_transaction(transaction: &Transaction<'_>, asset_id: &str, favorite: bool) -> CoreResult<bool> {
+        Self::ensure_active_asset_in_transaction(transaction, asset_id)?;
+        Self::set_favorite_in_transaction_indexed(transaction, asset_id, favorite)
+    }
+
+    fn set_favorite_in_transaction_indexed(
         transaction: &Transaction<'_>,
         asset_id: &str,
         favorite: bool,
     ) -> CoreResult<bool> {
-        Self::ensure_active_asset_in_transaction(transaction, asset_id)?;
         let was_favorite = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM favorites WHERE asset_id=?1)",
             [asset_id],
@@ -2550,17 +2617,27 @@ impl Library {
             .connection
             .lock()
             .map_err(|_| CoreError::LockPoisoned)?;
-        let mut statement = connection.prepare("SELECT id,asset_id,kind,priority,status,progress,error_json,created_at,updated_at FROM jobs
-            ORDER BY CASE WHEN status IN ('Parsing','Rendering','Encoding','Cancelling') THEN 0
-                          WHEN status='Pending' THEN 1 ELSE 2 END,
-                     priority DESC,created_at DESC LIMIT 100")?;
+        let mut statement = connection.prepare("
+            SELECT j.id,j.asset_id,j.kind,j.priority,j.status,j.progress,j.error_json,j.created_at,j.updated_at,
+                   ((j.kind<>'thumbnail' OR j.id=(
+                       SELECT newest.id FROM jobs newest
+                       WHERE newest.kind='thumbnail' AND newest.asset_id IS j.asset_id
+                       ORDER BY newest.updated_at DESC,newest.created_at DESC,newest.id DESC LIMIT 1)) AND (j.asset_id IS NULL
+                       OR COALESCE(a.retired_format=0 AND a.visibility='normal',0))) AS is_current
+            FROM jobs j
+            LEFT JOIN assets a ON a.id=j.asset_id
+            ORDER BY CASE WHEN j.status IN ('Parsing','Rendering','Encoding','Cancelling') THEN 0
+                          WHEN j.status='Pending' THEN 1
+                          WHEN j.status='Failed' AND is_current THEN 2 ELSE 3 END,
+                     j.priority DESC,j.updated_at DESC,j.created_at DESC,j.id DESC LIMIT 100")?;
         let rows = statement.query_map([], |row| {
             let error_json: Option<String> = row.get(6)?;
             Ok(serde_json::json!({
                 "id":row.get::<_,String>(0)?, "asset_id":row.get::<_,Option<String>>(1)?, "kind":row.get::<_,String>(2)?,
                 "priority":row.get::<_,i64>(3)?, "status":row.get::<_,String>(4)?, "progress":row.get::<_,f64>(5)?,
                 "error":error_json.and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok()),
-                "created_at":row.get::<_,String>(7)?, "updated_at":row.get::<_,String>(8)?
+                "created_at":row.get::<_,String>(7)?, "updated_at":row.get::<_,String>(8)?,
+                "is_current":row.get::<_,bool>(9)?
             }))
         })?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -2627,11 +2704,11 @@ mod storage_tests {
         let path = directory.join("future.sqlite3");
         {
             let connection = Connection::open(&path).unwrap();
-            connection.execute_batch("CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES ('preserve'); PRAGMA user_version=19;").unwrap();
+            connection.execute_batch("CREATE TABLE sentinel(value TEXT); INSERT INTO sentinel VALUES ('preserve'); PRAGMA user_version=20;").unwrap();
         }
-        assert!(matches!(Library::open(&path), Err(CoreError::UnsupportedDatabaseVersion { found: 19, supported: 18 })));
+        assert!(matches!(Library::open(&path), Err(CoreError::UnsupportedDatabaseVersion { found: 20, supported: 19 })));
         let connection = Connection::open(&path).unwrap();
-        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 19);
+        assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), 20);
         assert_eq!(connection.pragma_query_value(None, "journal_mode", |row| row.get::<_, String>(0)).unwrap(), "delete");
         assert_eq!(connection.query_row("SELECT value FROM sentinel", [], |row| row.get::<_, String>(0)).unwrap(), "preserve");
         assert_eq!(connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |row| row.get::<_, i64>(0)).unwrap(), 1);
@@ -2643,7 +2720,9 @@ mod storage_tests {
     fn version_fifteen_migration_preserves_existing_task_and_setting() {
         let library = Library::in_memory().unwrap();
         library.connection().unwrap().execute_batch(
-            "ALTER TABLE jobs DROP COLUMN claim_owner;
+            "DROP INDEX idx_assets_browse_name;
+             DROP INDEX idx_jobs_thumbnail_latest;
+             ALTER TABLE jobs DROP COLUMN claim_owner;
              INSERT INTO settings(key,value_json,updated_at) VALUES ('fixture','42','now');
              INSERT INTO jobs(id,kind,status,created_at,updated_at) VALUES ('old','thumbnail','Failed','now','now');
              PRAGMA user_version=15;"
@@ -2653,6 +2732,7 @@ mod storage_tests {
         assert_eq!(connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0)).unwrap(), Library::SCHEMA_VERSION);
         assert_eq!(connection.query_row("SELECT value_json FROM settings WHERE key='fixture'", [], |row| row.get::<_, String>(0)).unwrap(), "42");
         assert_eq!(connection.query_row("SELECT status,claim_owner FROM jobs WHERE id='old'", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))).unwrap(), ("Failed".to_owned(), None));
+        assert_eq!(connection.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN ('idx_assets_browse_name','idx_jobs_thumbnail_latest')", [], |row| row.get::<_, i64>(0)).unwrap(), 2);
     }
 
     #[test]
@@ -2742,6 +2822,23 @@ mod storage_tests {
         assert_eq!(library.mark_outdated_thumbnails().unwrap(), 0);
         assert_eq!(library.inspect_asset("a").unwrap().card_status, "CardStale");
         assert_eq!(library.inspect_asset("b").unwrap().card_status, "CardValid");
+        let candidates = ["a", "b", "c", "b", "missing"].map(str::to_owned);
+        let matches = library.matching_asset_ids(&candidates, Some(AssetType::Model), Some("dress"), Some("r"), false,
+            None, Some("C:/models"), true, Some(&saved.id), Some(rule(crate::FilterField::Tag, "blue"))).unwrap();
+        assert_eq!(matches, ["b"]);
+        assert!(library.matching_asset_ids(&candidates, None, None, None, false, None, Some("C:/models/sub"), false,
+            Some(&saved.id), None).unwrap().is_empty());
+        library.connection().unwrap().execute("INSERT INTO favorites(asset_id,created_at) VALUES ('b','now')", []).unwrap();
+        assert_eq!(library.matching_asset_ids(&candidates, None, None, None, true, None, None, true, None, None).unwrap(), ["b"]);
+        library.connection().unwrap().execute("DELETE FROM favorites WHERE asset_id='b'", []).unwrap();
+        assert!(library.matching_asset_ids(&candidates, None, None, None, true, None, None, true, None, None).unwrap().is_empty());
+        library.connection().unwrap().execute("DELETE FROM asset_tags WHERE asset_id='b' AND tag_id='t2'", []).unwrap();
+        assert!(library.matching_asset_ids(&candidates, None, None, None, false, None, None, true, Some(&saved.id), None).unwrap().is_empty());
+        library.connection().unwrap().execute("UPDATE assets SET visibility='auxiliary' WHERE id='b'", []).unwrap();
+        let mut matches = library.matching_asset_ids(&candidates, None, None, None, false, None, None, true, None, None).unwrap();
+        matches.sort();
+        assert_eq!(matches, ["a", "c"]);
+        assert!(library.matching_asset_ids(&vec!["a".into(); 1001], None, None, None, false, None, None, true, None, None).is_err());
     }
 
     #[test]

@@ -499,15 +499,7 @@ pub(crate) fn scan(
             touched_asset_ids.insert(stored_id);
         }
         if let Some(restored_asset_id) = recovered_id.as_deref() {
-            for tag in recovered_tags {
-                library.add_asset_tag(restored_asset_id, &tag, "user", None)?;
-            }
-            for tag in recovered_suppressed_tags {
-                library.remove_asset_tag(restored_asset_id, &tag)?;
-            }
-            if recovered_favorite {
-                library.set_favorite(restored_asset_id, true)?;
-            }
+            library.restore_card_preferences(restored_asset_id, &recovered_tags, &recovered_suppressed_tags, recovered_favorite)?;
         }
         if existing.is_some() || moved_id.is_some() || recovered_id.is_some() {
             report.assets_updated += 1;
@@ -623,6 +615,12 @@ pub(crate) fn scan(
     let renderer_revision = cards::expected_renderer_revision(library, root.asset_type)?;
     last_progress = Instant::now();
     for (index, asset_id) in asset_ids.into_iter().enumerate() {
+        // Delta scopes can touch camera-only assets too. They remain indexed
+        // dependencies, but have no interactive resource card to verify.
+        if !full_scan && !library.connection()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM assets WHERE id=?1 AND retired_format=0 AND visibility='normal')",
+            [&asset_id], |row| row.get::<_, bool>(0),
+        )? { continue; }
         if index % 32 == 0 || last_progress.elapsed() >= Duration::from_millis(500) {
             library.update_scan_progress(
                 &root.id, "Verifying", 0.83 + 0.12 * index as f64 / verify_total.max(1) as f64,
@@ -685,7 +683,7 @@ pub(crate) fn list_asset_page(
     recursive_scope: bool,
 ) -> CoreResult<AssetPage> {
     list_asset_page_filtered(library, asset_type, query, root_id, favorite_only, cursor,
-        limit, motion_format, directory_path, recursive_scope, None)
+        limit, motion_format, directory_path, recursive_scope, None, "name")
 }
 
 pub(crate) fn list_agent_link_asset_page(
@@ -741,18 +739,21 @@ pub(crate) fn list_agent_link_asset_page(
 pub(crate) fn list_asset_page_filtered(
     library: &Library, asset_type: Option<AssetType>, query: Option<&str>, root_id: Option<&str>,
     favorite_only: bool, cursor: Option<&AssetCursor>, limit: usize, motion_format: Option<&str>,
-    directory_path: Option<&str>, recursive_scope: bool, expression: Option<&crate::FilterExpr>,
+    directory_path: Option<&str>, recursive_scope: bool, expression: Option<&crate::FilterExpr>, sort: &str,
 ) -> CoreResult<AssetPage> {
+    let (predicate, values) = browse_predicate(asset_type, favorite_only, motion_format, directory_path, recursive_scope, expression)?;
+    ordered_page(library, query, root_id, limit, &predicate, values, cursor, sort)
+}
+
+fn browse_predicate(
+    asset_type: Option<AssetType>, favorite_only: bool, motion_format: Option<&str>,
+    directory_path: Option<&str>, recursive_scope: bool, expression: Option<&crate::FilterExpr>,
+) -> CoreResult<(String, Vec<SqlValue>)> {
     let (extra_predicate, extra_values) = expression
         .map(|expression| crate::filters::compile_after(expression, 8))
         .transpose()?.unwrap_or_else(|| ("1".to_owned(), Vec::new()));
     let type_text = asset_type.map(|asset_type| asset_type.as_str().to_owned());
-    list_asset_page_with_predicate(
-        library,
-        query,
-        root_id,
-        limit,
-        &format!("(?2 IS NULL OR a.asset_type=?2) AND (?3=0 OR EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=a.id))
+    Ok((format!("(?2 IS NULL OR a.asset_type=?2) AND (?3=0 OR EXISTS(SELECT 1 FROM favorites f WHERE f.asset_id=a.id))
          AND (?4 IS NULL OR (a.asset_type='motion' AND lower(a.primary_source) LIKE ('%.' || ?4)))
          AND (?5 IS NULL OR a.asset_directory=?5 COLLATE NOCASE OR (?6=1 AND (substr(a.asset_directory,1,length(?7)+1)=(?7 || char(92)) COLLATE NOCASE OR substr(a.asset_directory,1,length(?7)+1)=(?7 || '/') COLLATE NOCASE))) AND ({extra_predicate})"),
         vec![
@@ -763,8 +764,37 @@ pub(crate) fn list_asset_page_filtered(
             SqlValue::Integer(i64::from(recursive_scope)),
             directory_path.map(|value| SqlValue::Text(value.trim_end_matches(['\\', '/']).to_owned())).unwrap_or(SqlValue::Null),
         ].into_iter().chain(extra_values).collect(),
-        cursor,
-    )
+    ))
+}
+
+pub(crate) fn matching_asset_ids(
+    library: &Library, asset_ids: &[String], asset_type: Option<AssetType>, query: Option<&str>,
+    root_id: Option<&str>, favorite_only: bool, motion_format: Option<&str>,
+    directory_path: Option<&str>, recursive_scope: bool, expression: Option<&crate::FilterExpr>,
+) -> CoreResult<Vec<String>> {
+    if asset_ids.len() > 1000 || asset_ids.iter().any(|id| id.len() > 128) {
+        return Err(CoreError::InvalidFilter("每次最多核对1000个有效资产ID".to_owned()));
+    }
+    if asset_ids.is_empty() { return Ok(Vec::new()); }
+    let (predicate, filter_values) = browse_predicate(asset_type, favorite_only, motion_format, directory_path, recursive_scope, expression)?;
+    let root_parameter = filter_values.len() + 2;
+    let ids_parameter = root_parameter + 1;
+    let sql = format!(
+        "SELECT a.id FROM assets a
+         LEFT JOIN metadata m ON m.asset_id=a.id AND m.key='parsed'
+         LEFT JOIN cards c ON c.asset_id=a.id
+         WHERE a.id IN (SELECT value FROM json_each(?{ids_parameter}))
+           AND a.retired_format=0 AND a.visibility='normal' AND {ASSET_SEARCH_PREDICATE}
+           AND ({predicate}) AND (?{root_parameter} IS NULL OR a.root_id=?{root_parameter})"
+    );
+    let mut values = vec![query.and_then(search_query_parameter).map(SqlValue::Text).unwrap_or(SqlValue::Null)];
+    values.extend(filter_values);
+    values.push(root_id.map(|id| SqlValue::Text(id.to_owned())).unwrap_or(SqlValue::Null));
+    values.push(SqlValue::Text(serde_json::to_string(asset_ids)?));
+    let connection = library.connection()?;
+    let mut statement = connection.prepare(&sql)?;
+    Ok(statement.query_map(rusqlite::params_from_iter(values), |row| row.get(0))?
+        .collect::<Result<Vec<_>, _>>()?)
 }
 
 pub(crate) fn list_assets_with_predicate(
@@ -818,13 +848,46 @@ pub(crate) fn list_asset_page_with_predicate(
     filter_values: Vec<SqlValue>,
     cursor: Option<&AssetCursor>,
 ) -> CoreResult<AssetPage> {
+    ordered_page(library, query, root_id, limit, predicate, filter_values, cursor, "name")
+}
+
+fn ordered_page(
+    library: &Library,
+    query: Option<&str>,
+    root_id: Option<&str>,
+    limit: usize,
+    predicate: &str,
+    filter_values: Vec<SqlValue>,
+    cursor: Option<&AssetCursor>,
+    sort: &str,
+) -> CoreResult<AssetPage> {
     let page_size = limit.clamp(1, MAX_LIST_ITEMS);
     let root_parameter = filter_values.len() + 2;
     let cursor_name_parameter = root_parameter + 1;
     let cursor_id_parameter = root_parameter + 2;
     let limit_parameter = root_parameter + 3;
+    // Only these fixed expressions enter the SQL. The cursor carries the last
+    // sort key and id, so ties are stable across pages in either direction.
+    let (column, direction, comparison) = match sort {
+        "name" => ("a.name COLLATE NOCASE", "ASC", ">"),
+        "reverse" => ("a.name COLLATE NOCASE", "DESC", "<"),
+        "updated" => ("a.updated_at", "DESC", "<"),
+        _ => return Err(CoreError::InvalidFilter("未知排序方式".into())),
+    };
+    let seek = if cursor.is_some() {
+        format!("AND ({column},a.id) {comparison} (?{cursor_name_parameter},?{cursor_id_parameter})")
+    } else { String::new() };
+    let metadata_join = if predicate.contains("m.") { "LEFT JOIN metadata m ON m.asset_id=a.id AND m.key='parsed'" } else { "" };
+    let card_join = if predicate.contains("c.") { "LEFT JOIN cards c ON c.asset_id=a.id" } else { "" };
     let sql = format!(
-        "SELECT a.id,a.asset_type,a.root_id,a.name,a.primary_source,a.asset_directory,
+        "WITH page AS MATERIALIZED (
+           SELECT a.id,{column} AS sort_key FROM assets a {metadata_join} {card_join}
+           WHERE a.retired_format=0 AND a.visibility='normal' AND {ASSET_SEARCH_PREDICATE}
+             AND ({predicate}) AND (?{root_parameter} IS NULL OR a.root_id=?{root_parameter})
+             {seek}
+           ORDER BY {column} {direction},a.id {direction} LIMIT ?{limit_parameter}
+         )
+         SELECT a.id,a.asset_type,a.root_id,a.name,a.primary_source,a.asset_directory,
                 CASE WHEN json_valid(m.value_json) THEN json_extract(m.value_json,'$.file_type') END,
                 CASE WHEN json_valid(m.value_json) THEN json_extract(m.value_json,'$.is_pose') END,
                 a.statuses_json,a.updated_at,COALESCE(c.status,'CardMissing'),
@@ -841,14 +904,13 @@ pub(crate) fn list_asset_page_with_predicate(
                 CASE WHEN json_valid(m.value_json) THEN json_extract(m.value_json,'$.skeleton_class') END,
                 a.fingerprint || ':' || COALESCE(c.card_path,'') || ':' || COALESCE(CAST(c.modified_ns AS TEXT),'')
                   || ':' || COALESCE(CAST(c.file_size AS TEXT),'') || ':' || COALESCE(c.renderer_revision,'')
-                  || ':' || COALESCE(c.status,'CardMissing')
-         FROM assets a LEFT JOIN metadata m ON m.asset_id=a.id AND m.key='parsed' LEFT JOIN cards c ON c.asset_id=a.id
-         WHERE a.retired_format=0 AND a.visibility='normal' AND {ASSET_SEARCH_PREDICATE}
-           AND ({predicate})
-           AND (?{root_parameter} IS NULL OR a.root_id=?{root_parameter})
-           AND (?{cursor_name_parameter} IS NULL OR a.name COLLATE NOCASE > ?{cursor_name_parameter} COLLATE NOCASE
-                OR (a.name COLLATE NOCASE = ?{cursor_name_parameter} COLLATE NOCASE AND a.id > ?{cursor_id_parameter}))
-         ORDER BY a.name COLLATE NOCASE,a.id LIMIT ?{limit_parameter}"
+                  || ':' || COALESCE(c.status,'CardMissing'),
+                CASE WHEN json_valid(m.value_json) THEN json_extract(m.value_json,
+                  '$.polygon_count','$.duration_seconds','$.total_frames') END
+         FROM page JOIN assets a ON a.id=page.id
+         LEFT JOIN metadata m ON m.asset_id=a.id AND m.key='parsed'
+         LEFT JOIN cards c ON c.asset_id=a.id
+         ORDER BY page.sort_key {direction},page.id {direction}"
     );
     let mut values = Vec::with_capacity(filter_values.len() + 5);
     values.push(
@@ -886,7 +948,7 @@ pub(crate) fn list_asset_page_with_predicate(
     }
     let next_cursor = if has_more {
         items.last().map(|asset| AssetCursor {
-            name: asset.name.clone(),
+            name: if sort == "updated" { asset.updated_at.clone() } else { asset.name.clone() },
             id: asset.id.clone(),
         })
     } else {
@@ -963,7 +1025,7 @@ fn asset_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
                 .is_some_and(|version| version.starts_with(preview_settings_version))
     });
     let card_status: String = row.get(10)?;
-    let card_status = if thumbnail.is_some_and(|thumbnail| !thumbnail.is_null())
+    let card_status = if thumbnail.as_ref().is_some_and(|thumbnail| !thumbnail.is_null())
         && !has_thumbnail && card_status == "CardValid" {
         "CardStale".to_owned()
     } else { card_status };
@@ -975,6 +1037,12 @@ fn asset_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
     if let (Some(path), Some(object)) = (paired_camera, metadata.as_object_mut()) {
         object.insert("paired_camera_path".to_owned(), Value::String(path));
     }
+    crate::display_labels::asset_labels(&mut metadata, &row.get::<_, String>(3)?, &row.get::<_, String>(4)?);
+    let mut statuses = parse_statuses(&statuses_json);
+    if let Some(diagnostics) = thumbnail.as_ref().and_then(|value| value.pointer("/render_report/diagnostics")).and_then(Value::as_array) {
+        if diagnostics.iter().any(|value| value.as_str() == Some("SkeletonOnlyRestPreview")) { statuses.push("SkeletonPreview".to_owned()); }
+        if diagnostics.iter().any(|value| value.as_str().is_some_and(|value| value.starts_with("InvalidGeometryOmitted:") || value.starts_with("InvalidVmdKeyframesOmitted:"))) { statuses.push("PartialPreview".to_owned()); }
+    }
     Ok(Asset {
         id: row.get(0)?,
         asset_type: AssetType::parse(&raw_type).unwrap_or(AssetType::Model),
@@ -984,7 +1052,7 @@ fn asset_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Asset> {
         asset_directory: row.get(5)?,
         fingerprint: row.get(6)?,
         metadata,
-        statuses: parse_statuses(&statuses_json),
+        statuses,
         updated_at: row.get(8)?,
         card_status,
         has_thumbnail,
@@ -1009,6 +1077,15 @@ fn asset_list_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetLi
     if let Some(class) = row.get::<_, Option<String>>(14)? {
         metadata.insert("skeleton_class".to_owned(), Value::String(class));
     }
+    if let Some(summary) = row.get::<_, Option<String>>(16)? {
+        if let Ok(values) = serde_json::from_str::<[Value; 3]>(&summary) {
+            for (key, value) in ["polygon_count", "duration_seconds", "total_frames"].into_iter().zip(values) {
+                if value.is_number() { metadata.insert(key.to_owned(), value); }
+            }
+        }
+    }
+    let mut metadata = Value::Object(metadata);
+    crate::display_labels::asset_labels(&mut metadata, &row.get::<_, String>(3)?, &row.get::<_, String>(4)?);
     Ok(AssetListItem {
         id: row.get(0)?,
         asset_type: AssetType::parse(&raw_type).unwrap_or(AssetType::Model),
@@ -1016,7 +1093,7 @@ fn asset_list_item_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AssetLi
         name: row.get(3)?,
         primary_source: row.get(4)?,
         asset_directory: row.get(5)?,
-        metadata: Value::Object(metadata),
+        metadata,
         statuses: parse_statuses(&statuses_json),
         updated_at: row.get(9)?,
         card_status: row.get(10)?,
@@ -1513,6 +1590,44 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod status_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires isolated copied VMD/card fixture at MMDBRIDGE_MOTION_RECOVERY_ROOT"]
+    fn camera_card_recovery_preserves_preferences_and_finishes_scan() {
+        let path = std::env::var("MMDBRIDGE_MOTION_RECOVERY_ROOT").unwrap();
+        let library = Library::in_memory().unwrap();
+        let root = library.add_root(AssetType::Motion, &path, None).unwrap();
+        let report = library.scan_root(&root.id).unwrap();
+        assert_eq!((report.files_seen, report.parse_failures), (2, 0));
+        let id = "1cdb78f1-058d-4f76-b648-e55a431a1c1c";
+        let connection = library.connection().unwrap();
+        assert_eq!(connection.query_row("SELECT visibility FROM assets WHERE id=?1", [id], |row| row.get::<_, String>(0)).unwrap(), "auxiliary");
+        assert_eq!(connection.query_row("SELECT COUNT(*) FROM asset_tags WHERE asset_id=?1", [id], |row| row.get::<_, i64>(0)).unwrap(), 3);
+        assert_eq!(connection.query_row("SELECT COUNT(*) FROM favorites WHERE asset_id=?1", [id], |row| row.get::<_, i64>(0)).unwrap(), 1);
+        assert_eq!(connection.query_row("SELECT normalized_name FROM asset_tag_overrides WHERE asset_id=?1", [id], |row| row.get::<_, String>(0)).unwrap(), "recovery-suppressed");
+        drop(connection);
+        assert!(matches!(library.add_asset_tag(id, "not-visible", "user", None), Err(CoreError::AssetNotFound(_))));
+        assert_eq!(library.scan_root(&root.id).unwrap().files_seen, 2);
+        crate::scan_queue::enqueue_inline(&library, &root.id).unwrap();
+        library.connection().unwrap().execute("UPDATE scan_state SET full_check=1 WHERE root_id=?1", [&root.id]).unwrap();
+        let work = library.claim_pending_scan(&root.id).unwrap().unwrap();
+        library.scan_queued_root(&root.id, &work).unwrap();
+        let state = library.list_scan_states().unwrap().remove(0);
+        assert_eq!(state.status, "Completed");
+        assert!(!state.full_check);
+        assert_eq!(library.list_assets(Some(AssetType::Motion), None, 10).unwrap().len(), 1);
+        // A file-watcher delta also visits auxiliary IDs, but must not invoke
+        // the visible-card verification API for them.
+        let source: String = library.connection().unwrap().query_row("SELECT primary_source FROM assets WHERE id=?1", [id], |row| row.get(0)).unwrap();
+        crate::scan_queue::enqueue_inline(&library, &root.id).unwrap();
+        library.connection().unwrap().execute(
+            "UPDATE scan_changes SET path=?2,path_key=?3,scope='file' WHERE root_id=?1",
+            params![root.id, source, scan_path_key(Path::new(&source))],
+        ).unwrap();
+        let work = library.claim_pending_scan(&root.id).unwrap().unwrap();
+        library.scan_queued_root(&root.id, &work).unwrap();
+        assert_eq!(library.list_scan_states().unwrap()[0].status, "Completed");
+    }
 
     #[test]
     fn parallel_scan_preserves_incremental_skip_and_isolates_parse_failures() {

@@ -2306,6 +2306,7 @@ dependencies = [
  "blake3",
  "bytemuck",
  "chrono",
+ "encoding_rs",
  "glam",
  "image",
  "mmd-anim-format",
@@ -2337,6 +2338,7 @@ dependencies = [
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
